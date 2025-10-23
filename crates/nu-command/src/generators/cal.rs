@@ -1,14 +1,11 @@
 use chrono::{Datelike, Local, NaiveDate};
-use indexmap::IndexMap;
 use nu_color_config::StyleComputer;
-use nu_engine::CallExt;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, IntoPipelineData, PipelineData, ShellError, Signature, Span, Spanned,
-    SyntaxShape, Type, Value,
-};
+use nu_engine::command_prelude::*;
+use nu_protocol::ast::{self, Expr, Expression};
+
 use std::collections::VecDeque;
+
+static DAYS_OF_THE_WEEK: [&str; 7] = ["su", "mo", "tu", "we", "th", "fr", "sa"];
 
 #[derive(Clone)]
 pub struct Cal;
@@ -20,6 +17,7 @@ struct Arguments {
     month_names: bool,
     full_year: Option<Spanned<i64>>,
     week_start: Option<Spanned<String>>,
+    as_table: bool,
 }
 
 impl Command for Cal {
@@ -32,29 +30,35 @@ impl Command for Cal {
             .switch("year", "Display the year column", Some('y'))
             .switch("quarter", "Display the quarter column", Some('q'))
             .switch("month", "Display the month column", Some('m'))
+            .switch("as-table", "output as a table", Some('t'))
             .named(
                 "full-year",
                 SyntaxShape::Int,
                 "Display a year-long calendar for the specified year",
                 None,
             )
-            .named(
-                "week-start",
-                SyntaxShape::String,
-                "Display the calendar with the specified day as the first day of the week",
-                None,
+            .param(
+                Flag::new("week-start")
+                    .arg(SyntaxShape::String)
+                    .desc(
+                        "Display the calendar with the specified day as the first day of the week",
+                    )
+                    .completion(Completion::new_list(DAYS_OF_THE_WEEK.as_slice())),
             )
             .switch(
                 "month-names",
                 "Display the month names instead of integers",
                 None,
             )
-            .input_output_types(vec![(Type::Nothing, Type::Table(vec![]))])
+            .input_output_types(vec![
+                (Type::Nothing, Type::String),
+                (Type::Nothing, Type::table()),
+            ])
             .allow_variants_without_examples(true) // TODO: supply exhaustive examples
             .category(Category::Generators)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Display a calendar."
     }
 
@@ -68,7 +72,7 @@ impl Command for Cal {
         cal(engine_state, stack, call, input)
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "This month's calendar",
@@ -81,8 +85,13 @@ impl Command for Cal {
                 result: None,
             },
             Example {
-                description: "This month's calendar with the week starting on monday",
-                example: "cal --week-start monday",
+                description: "This month's calendar with the week starting on Monday",
+                example: "cal --week-start mo",
+                result: None,
+            },
+            Example {
+                description: "How many 'Friday the Thirteenths' occurred in 2015?",
+                example: "cal --as-table --full-year 2015 | where fr == 13 | length",
                 result: None,
             },
         ]
@@ -107,6 +116,7 @@ pub fn cal(
         quarter: call.has_flag(engine_state, stack, "quarter")?,
         full_year: call.get_flag(engine_state, stack, "full-year")?,
         week_start: call.get_flag(engine_state, stack, "week-start")?,
+        as_table: call.has_flag(engine_state, stack, "as-table")?,
     };
 
     let style_computer = &StyleComputer::from_config(engine_state, stack);
@@ -137,7 +147,32 @@ pub fn cal(
         style_computer,
     )?;
 
-    Ok(Value::list(calendar_vec_deque.into_iter().collect(), tag).into_pipeline_data())
+    let mut table_no_index = ast::Call::new(Span::unknown());
+    table_no_index.add_named((
+        Spanned {
+            item: "index".to_string(),
+            span: Span::unknown(),
+        },
+        None,
+        Some(Expression::new_unknown(
+            Expr::Bool(false),
+            Span::unknown(),
+            Type::Bool,
+        )),
+    ));
+
+    let cal_table_output =
+        Value::list(calendar_vec_deque.into_iter().collect(), tag).into_pipeline_data();
+    if !arguments.as_table {
+        crate::Table.run(
+            engine_state,
+            stack,
+            &(&table_no_index).into(),
+            cal_table_output,
+        )
+    } else {
+        Ok(cal_table_output)
+    }
 }
 
 fn get_invalid_year_shell_error(head: Span) -> ShellError {
@@ -217,10 +252,10 @@ fn add_months_of_year_to_table(
     for month_number in start_month..=end_month {
         let mut new_current_day_option: Option<u32> = None;
 
-        if let Some(current_day) = current_day_option {
-            if month_number == current_month {
-                new_current_day_option = Some(current_day)
-            }
+        if let Some(current_day) = current_day_option
+            && month_number == current_month
+        {
+            new_current_day_option = Some(current_day)
         }
 
         let add_month_to_table_result = add_month_to_table(
@@ -260,37 +295,31 @@ fn add_month_to_table(
                 return Err(ShellError::UnknownOperator {
                     op_token: "Issue parsing command, invalid command".to_string(),
                     span: tag,
-                })
+                });
             }
         },
     };
 
-    let mut days_of_the_week = ["su", "mo", "tu", "we", "th", "fr", "sa"];
+    let mut days_of_the_week = DAYS_OF_THE_WEEK;
+    let mut total_start_offset: u32 = month_helper.day_number_of_week_month_starts_on;
 
-    let mut week_start_day = days_of_the_week[0].to_string();
-    if let Some(day) = &arguments.week_start {
-        let s = &day.item;
-        if days_of_the_week.contains(&s.as_str()) {
-            week_start_day = s.to_string();
+    if let Some(week_start_day) = &arguments.week_start {
+        if let Some(position) = days_of_the_week
+            .iter()
+            .position(|day| *day == week_start_day.item)
+        {
+            days_of_the_week.rotate_left(position);
+            total_start_offset += (days_of_the_week.len() - position) as u32;
+            total_start_offset %= days_of_the_week.len() as u32;
         } else {
             return Err(ShellError::TypeMismatch {
-                err_message: "The specified week start day is invalid".to_string(),
-                span: day.span,
+                err_message: format!(
+                    "The specified week start day is invalid, expected one of {DAYS_OF_THE_WEEK:?}"
+                ),
+                span: week_start_day.span,
             });
         }
-    }
-
-    let week_start_day_offset = days_of_the_week.len()
-        - days_of_the_week
-            .iter()
-            .position(|day| *day == week_start_day)
-            .unwrap_or(0);
-
-    days_of_the_week.rotate_right(week_start_day_offset);
-
-    let mut total_start_offset: u32 =
-        month_helper.day_number_of_week_month_starts_on + week_start_day_offset as u32;
-    total_start_offset %= days_of_the_week.len() as u32;
+    };
 
     let mut day_number: u32 = 1;
     let day_limit: u32 = total_start_offset + month_helper.number_of_days_in_month;
@@ -301,17 +330,17 @@ fn add_month_to_table(
     let should_show_month_names = arguments.month_names;
 
     while day_number <= day_limit {
-        let mut indexmap = IndexMap::new();
+        let mut record = Record::new();
 
         if should_show_year_column {
-            indexmap.insert(
+            record.insert(
                 "year".to_string(),
                 Value::int(month_helper.selected_year as i64, tag),
             );
         }
 
         if should_show_quarter_column {
-            indexmap.insert(
+            record.insert(
                 "quarter".to_string(),
                 Value::int(month_helper.quarter_number as i64, tag),
             );
@@ -324,7 +353,7 @@ fn add_month_to_table(
                 Value::int(month_helper.selected_month as i64, tag)
             };
 
-            indexmap.insert("month".to_string(), month_value);
+            record.insert("month".to_string(), month_value);
         }
 
         for day in &days_of_the_week {
@@ -338,28 +367,28 @@ fn add_month_to_table(
 
                 value = Value::int(adjusted_day_number as i64, tag);
 
-                if let Some(current_day) = current_day_option {
-                    if current_day == adjusted_day_number {
-                        // This colors the current day
-                        let header_style =
-                            style_computer.compute("header", &Value::nothing(Span::unknown()));
+                if let Some(current_day) = current_day_option
+                    && current_day == adjusted_day_number
+                {
+                    // This colors the current day
+                    let header_style =
+                        style_computer.compute("header", &Value::nothing(Span::unknown()));
 
-                        value = Value::string(
-                            header_style
-                                .paint(adjusted_day_number.to_string())
-                                .to_string(),
-                            tag,
-                        );
-                    }
+                    value = Value::string(
+                        header_style
+                            .paint(adjusted_day_number.to_string())
+                            .to_string(),
+                        tag,
+                    );
                 }
             }
 
-            indexmap.insert((*day).to_string(), value);
+            record.insert((*day).to_string(), value);
 
             day_number += 1;
         }
 
-        calendar_vec_deque.push_back(Value::record(indexmap.into_iter().collect(), tag))
+        calendar_vec_deque.push_back(Value::record(record, tag))
     }
 
     Ok(())

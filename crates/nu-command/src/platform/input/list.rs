@@ -1,12 +1,7 @@
-use dialoguer::{console::Term, Select};
-use dialoguer::{FuzzySelect, MultiSelect};
-use nu_engine::CallExt;
-use nu_protocol::ast::{Call, CellPath};
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, IntoPipelineData, PipelineData, ShellError, Signature, SyntaxShape, Type,
-    Value,
-};
+use dialoguer::{FuzzySelect, MultiSelect, Select, console::Term};
+use nu_engine::command_prelude::*;
+use nu_protocol::shell_error::io::IoError;
+
 use std::fmt::{Display, Formatter};
 
 enum InteractMode {
@@ -60,11 +55,11 @@ impl Command for InputList {
             .category(Category::Platform)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Interactive list selection."
     }
 
-    fn extra_usage(&self) -> &str {
+    fn extra_description(&self) -> &str {
         "Abort with esc or q."
     }
 
@@ -85,6 +80,7 @@ impl Command for InputList {
         let fuzzy = call.has_flag(engine_state, stack, "fuzzy")?;
         let index = call.has_flag(engine_state, stack, "index")?;
         let display_path: Option<CellPath> = call.get_flag(engine_state, stack, "display")?;
+        let config = stack.get_config(engine_state);
 
         let options: Vec<Options> = match input {
             PipelineData::Value(Value::Range { .. }, ..)
@@ -93,11 +89,10 @@ impl Command for InputList {
                 .into_iter()
                 .map(move |val| {
                     let display_value = if let Some(ref cellpath) = display_path {
-                        val.clone()
-                            .follow_cell_path(&cellpath.members, false)?
-                            .to_expanded_string(", ", engine_state.get_config())
+                        val.follow_cell_path(&cellpath.members)?
+                            .to_expanded_string(", ", &config)
                     } else {
-                        val.to_expanded_string(", ", engine_state.get_config())
+                        val.to_expanded_string(", ", &config)
                     };
                     Ok(Options {
                         name: display_value,
@@ -110,7 +105,7 @@ impl Command for InputList {
                 return Err(ShellError::TypeMismatch {
                     err_message: "expected a list, a table, or a range".to_string(),
                     span: head,
-                })
+                });
             }
         };
 
@@ -128,14 +123,8 @@ impl Command for InputList {
             });
         }
 
-        // could potentially be used to map the use theme colors at some point
-        // let theme = dialoguer::theme::ColorfulTheme {
-        //     active_item_style: Style::new().fg(Color::Cyan).bold(),
-        //     ..Default::default()
-        // };
-
-        let ans: InteractMode = if multi {
-            let multi_select = MultiSelect::new(); //::with_theme(&theme);
+        let answer: InteractMode = if multi {
+            let multi_select = MultiSelect::with_theme(&NuTheme);
 
             InteractMode::Multi(
                 if let Some(prompt) = prompt {
@@ -146,12 +135,12 @@ impl Command for InputList {
                 .items(&options)
                 .report(false)
                 .interact_on_opt(&Term::stderr())
-                .map_err(|err| ShellError::IOError {
-                    msg: format!("{}: {}", INTERACT_ERROR, err),
+                .map_err(|dialoguer::Error::IO(err)| {
+                    IoError::new_with_additional_context(err, call.head, None, INTERACT_ERROR)
                 })?,
             )
         } else if fuzzy {
-            let fuzzy_select = FuzzySelect::new(); //::with_theme(&theme);
+            let fuzzy_select = FuzzySelect::with_theme(&NuTheme);
 
             InteractMode::Single(
                 if let Some(prompt) = prompt {
@@ -163,12 +152,12 @@ impl Command for InputList {
                 .default(0)
                 .report(false)
                 .interact_on_opt(&Term::stderr())
-                .map_err(|err| ShellError::IOError {
-                    msg: format!("{}: {}", INTERACT_ERROR, err),
+                .map_err(|dialoguer::Error::IO(err)| {
+                    IoError::new_with_additional_context(err, call.head, None, INTERACT_ERROR)
                 })?,
             )
         } else {
-            let select = Select::new(); //::with_theme(&theme);
+            let select = Select::with_theme(&NuTheme);
             InteractMode::Single(
                 if let Some(prompt) = prompt {
                     select.with_prompt(&prompt)
@@ -179,13 +168,13 @@ impl Command for InputList {
                 .default(0)
                 .report(false)
                 .interact_on_opt(&Term::stderr())
-                .map_err(|err| ShellError::IOError {
-                    msg: format!("{}: {}", INTERACT_ERROR, err),
+                .map_err(|dialoguer::Error::IO(err)| {
+                    IoError::new_with_additional_context(err, call.head, None, INTERACT_ERROR)
                 })?,
             )
         };
 
-        Ok(match ans {
+        Ok(match answer {
             InteractMode::Multi(res) => {
                 if index {
                     match res {
@@ -224,7 +213,7 @@ impl Command for InputList {
         .into_pipeline_data())
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Return a single value from a list",
@@ -257,6 +246,84 @@ impl Command for InputList {
                 result: None,
             },
         ]
+    }
+}
+
+use dialoguer::theme::{SimpleTheme, Theme};
+use nu_ansi_term::ansi::RESET;
+
+// could potentially be used to map the use theme colors at some point
+
+/// Theme for handling already colored items gracefully.
+struct NuTheme;
+
+impl Theme for NuTheme {
+    fn format_select_prompt_item(
+        &self,
+        f: &mut dyn std::fmt::Write,
+        text: &str,
+        active: bool,
+    ) -> std::fmt::Result {
+        SimpleTheme.format_select_prompt_item(f, text, active)?;
+        write!(f, "{RESET}")
+    }
+
+    fn format_multi_select_prompt_item(
+        &self,
+        f: &mut dyn std::fmt::Write,
+        text: &str,
+        checked: bool,
+        active: bool,
+    ) -> std::fmt::Result {
+        SimpleTheme.format_multi_select_prompt_item(f, text, checked, active)?;
+        write!(f, "{RESET}")
+    }
+
+    fn format_sort_prompt_item(
+        &self,
+        f: &mut dyn std::fmt::Write,
+        text: &str,
+        picked: bool,
+        active: bool,
+    ) -> std::fmt::Result {
+        SimpleTheme.format_sort_prompt_item(f, text, picked, active)?;
+        writeln!(f, "{RESET}")
+    }
+
+    fn format_fuzzy_select_prompt_item(
+        &self,
+        f: &mut dyn std::fmt::Write,
+        text: &str,
+        active: bool,
+        highlight_matches: bool,
+        matcher: &fuzzy_matcher::skim::SkimMatcherV2,
+        search_term: &str,
+    ) -> std::fmt::Result {
+        use fuzzy_matcher::FuzzyMatcher;
+        write!(f, "{} ", if active { ">" } else { " " })?;
+
+        if !highlight_matches {
+            return write!(f, "{text}{RESET}");
+        }
+        let Some((_score, indices)) = matcher.fuzzy_indices(text, search_term) else {
+            return write!(f, "{text}{RESET}");
+        };
+        let prefix = nu_ansi_term::Style::new()
+            .italic()
+            .underline()
+            .prefix()
+            .to_string();
+        // HACK: Reset italic and underline, from the `ansi` command, should be moved to `nu_ansi_term`
+        let suffix = "\x1b[23;24m";
+
+        for (idx, c) in text.chars().enumerate() {
+            if indices.contains(&idx) {
+                write!(f, "{prefix}{c}{suffix}")?;
+            } else {
+                write!(f, "{c}")?;
+            }
+        }
+        write!(f, "{RESET}")
     }
 }
 

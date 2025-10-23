@@ -17,10 +17,10 @@ fn break_while_loop() {
 }
 
 #[test]
-fn break_each() {
-    let actual = nu!("
-        [1, 2, 3, 4, 5] | each {|x| if $x > 3 { break }; $x} | math sum
-        ");
+fn break_outside_loop() {
+    let actual = nu!(r#"break"#);
+    assert!(actual.err.contains("not_in_a_loop"));
 
-    assert_eq!(actual.out, "6");
+    let actual = nu!(r#"do { break }"#);
+    assert!(actual.err.contains("not_in_a_loop"));
 }

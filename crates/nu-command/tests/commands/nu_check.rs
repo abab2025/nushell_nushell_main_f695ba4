@@ -1,11 +1,11 @@
 use nu_test_support::fs::Stub::FileWithContentToBeTrimmed;
+use nu_test_support::nu;
 use nu_test_support::playground::Playground;
-use nu_test_support::{nu, pipeline};
 
 #[test]
 fn parse_script_success() {
     Playground::setup("nu_check_test_1", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "script.nu",
             r#"
                 greet "world"
@@ -16,12 +16,9 @@ fn parse_script_success() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                nu-check script.nu
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            nu-check script.nu
+        ");
 
         assert!(actual.err.is_empty());
     })
@@ -30,7 +27,7 @@ fn parse_script_success() {
 #[test]
 fn parse_script_with_wrong_type() {
     Playground::setup("nu_check_test_2", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "script.nu",
             r#"
                 greet "world"
@@ -41,12 +38,9 @@ fn parse_script_with_wrong_type() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                nu-check --debug --as-module script.nu
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            nu-check --debug --as-module script.nu
+        ");
 
         assert!(actual.err.contains("Failed to parse content"));
     })
@@ -54,7 +48,7 @@ fn parse_script_with_wrong_type() {
 #[test]
 fn parse_script_failure() {
     Playground::setup("nu_check_test_3", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "script.nu",
             r#"
                 greet "world"
@@ -65,12 +59,9 @@ fn parse_script_failure() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                nu-check --debug script.nu
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            nu-check --debug script.nu
+        ");
 
         assert!(actual.err.contains("Unexpected end of code"));
     })
@@ -79,7 +70,7 @@ fn parse_script_failure() {
 #[test]
 fn parse_module_success() {
     Playground::setup("nu_check_test_4", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "foo.nu",
             r#"
                 # foo.nu
@@ -94,12 +85,9 @@ fn parse_module_success() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                nu-check --as-module foo.nu
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            nu-check --as-module foo.nu
+        ");
 
         assert!(actual.err.is_empty());
     })
@@ -108,7 +96,7 @@ fn parse_module_success() {
 #[test]
 fn parse_module_with_wrong_type() {
     Playground::setup("nu_check_test_5", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "foo.nu",
             r#"
                 # foo.nu
@@ -123,12 +111,9 @@ fn parse_module_with_wrong_type() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                nu-check --debug foo.nu
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            nu-check --debug foo.nu
+        ");
 
         assert!(actual.err.contains("Failed to parse content"));
     })
@@ -136,7 +121,7 @@ fn parse_module_with_wrong_type() {
 #[test]
 fn parse_module_failure() {
     Playground::setup("nu_check_test_6", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "foo.nu",
             r#"
                 # foo.nu
@@ -151,12 +136,9 @@ fn parse_module_failure() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                nu-check --debug --as-module foo.nu
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            nu-check --debug --as-module foo.nu
+        ");
 
         assert!(actual.err.contains("Unexpected end of code"));
     })
@@ -165,21 +147,18 @@ fn parse_module_failure() {
 #[test]
 fn file_not_exist() {
     Playground::setup("nu_check_test_7", |dirs, _sandbox| {
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                nu-check --as-module foo.nu
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            nu-check --as-module foo.nu
+        ");
 
-        assert!(actual.err.contains("file not found"));
+        assert!(actual.err.contains("nu::shell::io::file_not_found"));
     })
 }
 
 #[test]
 fn parse_module_success_2() {
     Playground::setup("nu_check_test_10", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "foo.nu",
             r#"
                 # foo.nu
@@ -188,12 +167,9 @@ fn parse_module_success_2() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                nu-check --as-module foo.nu
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            nu-check --as-module foo.nu
+        ");
 
         assert!(actual.err.is_empty());
     })
@@ -202,7 +178,7 @@ fn parse_module_success_2() {
 #[test]
 fn parse_script_success_with_raw_stream() {
     Playground::setup("nu_check_test_11", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "script.nu",
             r#"
                 greet "world"
@@ -213,12 +189,9 @@ fn parse_script_success_with_raw_stream() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                open script.nu | nu-check
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            open script.nu | nu-check
+        ");
 
         assert!(actual.err.is_empty());
     })
@@ -227,7 +200,7 @@ fn parse_script_success_with_raw_stream() {
 #[test]
 fn parse_module_success_with_raw_stream() {
     Playground::setup("nu_check_test_12", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "foo.nu",
             r#"
                 # foo.nu
@@ -242,12 +215,9 @@ fn parse_module_success_with_raw_stream() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                open foo.nu | nu-check --as-module
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            open foo.nu | nu-check --as-module
+        ");
 
         assert!(actual.err.is_empty());
     })
@@ -256,12 +226,9 @@ fn parse_module_success_with_raw_stream() {
 #[test]
 fn parse_string_as_script_success() {
     Playground::setup("nu_check_test_13", |dirs, _sandbox| {
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            r#"
-                echo $'two(char nl)lines' | nu-check
-            "#
-        ));
+        let actual = nu!(cwd: dirs.test(), r#"
+            echo $'two(char nl)lines' | nu-check
+        "#);
 
         assert!(actual.err.is_empty());
     })
@@ -270,12 +237,9 @@ fn parse_string_as_script_success() {
 #[test]
 fn parse_string_as_script() {
     Playground::setup("nu_check_test_14", |dirs, _sandbox| {
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            r#"
-                echo $'two(char nl)lines' | nu-check --debug --as-module
-            "#
-        ));
+        let actual = nu!(cwd: dirs.test(), r#"
+            echo $'two(char nl)lines' | nu-check --debug --as-module
+        "#);
 
         println!("the output is {}", actual.err);
         assert!(actual.err.contains("Failed to parse content"));
@@ -285,7 +249,7 @@ fn parse_string_as_script() {
 #[test]
 fn parse_module_success_with_internal_stream() {
     Playground::setup("nu_check_test_15", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "foo.nu",
             r#"
                 # foo.nu
@@ -300,12 +264,9 @@ fn parse_module_success_with_internal_stream() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                open foo.nu | lines | nu-check --as-module
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            open foo.nu | lines | nu-check --as-module
+        ");
 
         assert!(actual.err.is_empty());
     })
@@ -314,7 +275,7 @@ fn parse_module_success_with_internal_stream() {
 #[test]
 fn parse_script_success_with_complex_internal_stream() {
     Playground::setup("nu_check_test_16", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "grep.nu",
             r#"
                 #grep for nu
@@ -349,12 +310,9 @@ fn parse_script_success_with_complex_internal_stream() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                open grep.nu | lines | nu-check
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            open grep.nu | lines | nu-check
+        ");
 
         assert!(actual.err.is_empty());
     })
@@ -363,7 +321,7 @@ fn parse_script_success_with_complex_internal_stream() {
 #[test]
 fn parse_script_failure_with_complex_internal_stream() {
     Playground::setup("nu_check_test_17", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "grep.nu",
             r#"
                 #grep for nu
@@ -398,12 +356,9 @@ fn parse_script_failure_with_complex_internal_stream() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                open grep.nu | lines | nu-check
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            open grep.nu | lines | nu-check
+        ");
 
         assert_eq!(actual.out, "false".to_string());
     })
@@ -412,7 +367,7 @@ fn parse_script_failure_with_complex_internal_stream() {
 #[test]
 fn parse_script_success_with_complex_external_stream() {
     Playground::setup("nu_check_test_18", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "grep.nu",
             r#"
                 #grep for nu
@@ -447,12 +402,9 @@ fn parse_script_success_with_complex_external_stream() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                open grep.nu | nu-check
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            open grep.nu | nu-check
+        ");
 
         assert!(actual.err.is_empty());
     })
@@ -461,7 +413,7 @@ fn parse_script_success_with_complex_external_stream() {
 #[test]
 fn parse_module_success_with_complex_external_stream() {
     Playground::setup("nu_check_test_19", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "grep.nu",
             r#"
                 #grep for nu
@@ -496,12 +448,9 @@ fn parse_module_success_with_complex_external_stream() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                open grep.nu | nu-check --debug --as-module
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            open grep.nu | nu-check --debug --as-module
+        ");
 
         assert!(actual.err.is_empty());
     })
@@ -510,7 +459,7 @@ fn parse_module_success_with_complex_external_stream() {
 #[test]
 fn parse_with_flag_success_for_complex_external_stream() {
     Playground::setup("nu_check_test_20", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "grep.nu",
             r#"
                 #grep for nu
@@ -545,12 +494,9 @@ fn parse_with_flag_success_for_complex_external_stream() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                open grep.nu | nu-check --debug
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            open grep.nu | nu-check --debug
+        ");
 
         assert!(actual.err.is_empty());
     })
@@ -559,7 +505,7 @@ fn parse_with_flag_success_for_complex_external_stream() {
 #[test]
 fn parse_with_flag_failure_for_complex_external_stream() {
     Playground::setup("nu_check_test_21", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "grep.nu",
             r#"
                 #grep for nu
@@ -594,12 +540,9 @@ fn parse_with_flag_failure_for_complex_external_stream() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                open grep.nu | nu-check --debug
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            open grep.nu | nu-check --debug
+        ");
 
         assert!(actual.err.contains("Failed to parse content"));
     })
@@ -608,7 +551,7 @@ fn parse_with_flag_failure_for_complex_external_stream() {
 #[test]
 fn parse_with_flag_failure_for_complex_list_stream() {
     Playground::setup("nu_check_test_22", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "grep.nu",
             r#"
                 #grep for nu
@@ -643,12 +586,9 @@ fn parse_with_flag_failure_for_complex_list_stream() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                open grep.nu | lines | nu-check --debug
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            open grep.nu | lines | nu-check --debug
+        ");
 
         assert!(actual.err.contains("Failed to parse content"));
     })
@@ -659,7 +599,7 @@ fn parse_script_with_nested_scripts_success() {
     Playground::setup("nu_check_test_24", |dirs, sandbox| {
         sandbox
             .mkdir("lol")
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "lol/lol.nu",
                 r#"
                     source-env ../foo.nu
@@ -667,25 +607,22 @@ fn parse_script_with_nested_scripts_success() {
                     overlay use ../lol/lol_shell.nu
                 "#,
             )])
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "lol/lol_shell.nu",
                 r#"
                     export def ls [] { "lol" }
                 "#,
             )])
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "foo.nu",
                 r#"
                     $env.FOO = 'foo'
                 "#,
             )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                nu-check lol/lol.nu
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            nu-check lol/lol.nu
+        ");
 
         assert_eq!(actual.out, "true");
     })
@@ -696,26 +633,23 @@ fn nu_check_respects_file_pwd() {
     Playground::setup("nu_check_test_25", |dirs, sandbox| {
         sandbox
             .mkdir("lol")
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "lol/lol.nu",
                 r#"
                     $env.RETURN = (nu-check ../foo.nu)
                 "#,
             )])
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "foo.nu",
                 r#"
                     echo 'foo'
                 "#,
             )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                source-env lol/lol.nu;
-                $env.RETURN
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            source-env lol/lol.nu;
+            $env.RETURN
+        ");
 
         assert_eq!(actual.out, "true");
     })
@@ -725,21 +659,21 @@ fn nu_check_module_dir() {
     Playground::setup("nu_check_test_26", |dirs, sandbox| {
         sandbox
             .mkdir("lol")
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "lol/mod.nu",
                 r#"
                     export module foo.nu
                     export def main [] { 'lol' }
                 "#,
             )])
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "lol/foo.nu",
                 r#"
                     export def main [] { 'lol foo' }
                 "#,
             )]);
 
-        let actual = nu!(cwd: dirs.test(), pipeline( "nu-check lol"));
+        let actual = nu!(cwd: dirs.test(), "nu-check lol");
 
         assert_eq!(actual.out, "true");
     })

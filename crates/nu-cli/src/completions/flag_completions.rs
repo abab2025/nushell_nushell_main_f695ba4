@@ -1,88 +1,58 @@
-use crate::completions::{Completer, CompletionOptions};
-use nu_protocol::{
-    ast::{Expr, Expression},
-    engine::StateWorkingSet,
-    Span,
+use crate::completions::{
+    Completer, CompletionOptions, SemanticSuggestion, SuggestionKind, completion_options::NuMatcher,
 };
-
+use nu_protocol::{
+    DeclId, Span,
+    engine::{Stack, StateWorkingSet},
+};
 use reedline::Suggestion;
 
 #[derive(Clone)]
 pub struct FlagCompletion {
-    expression: Expression,
-}
-
-impl FlagCompletion {
-    pub fn new(expression: Expression) -> Self {
-        Self { expression }
-    }
+    pub decl_id: DeclId,
 }
 
 impl Completer for FlagCompletion {
     fn fetch(
         &mut self,
         working_set: &StateWorkingSet,
-        prefix: Vec<u8>,
+        _stack: &Stack,
+        prefix: impl AsRef<str>,
         span: Span,
         offset: usize,
-        _: usize,
         options: &CompletionOptions,
-    ) -> Vec<Suggestion> {
-        // Check if it's a flag
-        if let Expr::Call(call) = &self.expression.expr {
-            let decl = working_set.get_decl(call.decl_id);
-            let sig = decl.signature();
+    ) -> Vec<SemanticSuggestion> {
+        let mut matcher = NuMatcher::new(prefix, options);
+        let mut add_suggestion = |value: String, description: String| {
+            matcher.add_semantic_suggestion(SemanticSuggestion {
+                suggestion: Suggestion {
+                    value,
+                    description: Some(description),
+                    span: reedline::Span {
+                        start: span.start - offset,
+                        end: span.end - offset,
+                    },
+                    append_whitespace: true,
+                    ..Suggestion::default()
+                },
+                kind: Some(SuggestionKind::Flag),
+            });
+        };
 
-            let mut output = vec![];
-
-            for named in &sig.named {
-                let flag_desc = &named.desc;
-                if let Some(short) = named.short {
-                    let mut named = vec![0; short.len_utf8()];
-                    short.encode_utf8(&mut named);
-                    named.insert(0, b'-');
-
-                    if options.match_algorithm.matches_u8(&named, &prefix) {
-                        output.push(Suggestion {
-                            value: String::from_utf8_lossy(&named).to_string(),
-                            description: Some(flag_desc.to_string()),
-                            style: None,
-                            extra: None,
-                            span: reedline::Span {
-                                start: span.start - offset,
-                                end: span.end - offset,
-                            },
-                            append_whitespace: true,
-                        });
-                    }
-                }
-
-                if named.long.is_empty() {
-                    continue;
-                }
-
-                let mut named = named.long.as_bytes().to_vec();
-                named.insert(0, b'-');
-                named.insert(0, b'-');
-
-                if options.match_algorithm.matches_u8(&named, &prefix) {
-                    output.push(Suggestion {
-                        value: String::from_utf8_lossy(&named).to_string(),
-                        description: Some(flag_desc.to_string()),
-                        style: None,
-                        extra: None,
-                        span: reedline::Span {
-                            start: span.start - offset,
-                            end: span.end - offset,
-                        },
-                        append_whitespace: true,
-                    });
-                }
+        let decl = working_set.get_decl(self.decl_id);
+        let sig = decl.signature();
+        for named in &sig.named {
+            if let Some(short) = named.short {
+                let mut name = String::from("-");
+                name.push(short);
+                add_suggestion(name, named.desc.clone());
             }
 
-            return output;
+            if named.long.is_empty() {
+                continue;
+            }
+            add_suggestion(format!("--{}", named.long), named.desc.clone());
         }
-
-        vec![]
+        matcher.results()
     }
 }

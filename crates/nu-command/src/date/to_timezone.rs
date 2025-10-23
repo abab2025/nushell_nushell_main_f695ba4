@@ -1,19 +1,17 @@
+use std::sync::LazyLock;
+
 use super::parser::datetime_in_timezone;
 use crate::date::utils::parse_date_from_string;
-use chrono::{DateTime, Local, LocalResult};
-use nu_engine::CallExt;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, PipelineData, ShellError, Signature, Span, Spanned, SyntaxShape, Type, Value,
-};
+use chrono::{DateTime, FixedOffset, Local, LocalResult, TimeZone};
+use nu_engine::command_prelude::*;
 
-use chrono::{FixedOffset, TimeZone};
+static TIMEZONES: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| chrono_tz::TZ_VARIANTS.iter().map(|tz| tz.name()).collect());
 
 #[derive(Clone)]
-pub struct SubCommand;
+pub struct DateToTimezone;
 
-impl Command for SubCommand {
+impl Command for DateToTimezone {
     fn name(&self) -> &str {
         "date to-timezone"
     }
@@ -22,15 +20,20 @@ impl Command for SubCommand {
         Signature::build("date to-timezone")
             .input_output_types(vec![(Type::Date, Type::Date), (Type::String, Type::Date)])
             .allow_variants_without_examples(true) // https://github.com/nushell/nushell/issues/7032
-            .required("time zone", SyntaxShape::String, "Time zone description.")
+            .param(
+                PositionalArg::new("time zone", SyntaxShape::String)
+                    .desc("Time zone description.")
+                    .completion(Completion::new_list(TIMEZONES.as_slice()))
+                    .required(),
+            )
             .category(Category::Date)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Convert a date to a given time zone."
     }
 
-    fn extra_usage(&self) -> &str {
+    fn extra_description(&self) -> &str {
         "Use 'date list-timezone' to list all supported time zones."
     }
 
@@ -57,16 +60,16 @@ impl Command for SubCommand {
         let timezone: Spanned<String> = call.req(engine_state, stack, 0)?;
 
         // This doesn't match explicit nulls
-        if matches!(input, PipelineData::Empty) {
+        if let PipelineData::Empty = input {
             return Err(ShellError::PipelineEmpty { dst_span: head });
         }
         input.map(
             move |value| helper(value, head, &timezone),
-            engine_state.ctrlc.clone(),
+            engine_state.signals(),
         )
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         let example_result_1 = || match FixedOffset::east_opt(5 * 3600)
             .expect("to timezone: help example is invalid")
             .with_ymd_and_hms(2020, 10, 10, 13, 00, 00)
@@ -122,9 +125,11 @@ fn helper(value: Value, head: Span, timezone: &Spanned<String>) -> Value {
             _to_timezone(dt.with_timezone(dt.offset()), timezone, head)
         }
         _ => Value::error(
-            ShellError::DatetimeParseError {
-                msg: value.to_debug_string(),
-                span: head,
+            ShellError::OnlySupportsThisInputType {
+                exp_input_type: "date, string (that represents datetime), or nothing".into(),
+                wrong_type: value.get_type().to_string(),
+                dst_span: head,
+                src_span: val_span,
             },
             head,
         ),
@@ -152,6 +157,6 @@ mod test {
     fn test_examples() {
         use crate::test_examples;
 
-        test_examples(SubCommand {})
+        test_examples(DateToTimezone {})
     }
 }

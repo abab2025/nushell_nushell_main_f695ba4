@@ -1,11 +1,5 @@
-use crate::database::{SQLiteDatabase, MEMORY_DB};
-use nu_engine::CallExt;
-use nu_protocol::{
-    ast::Call,
-    engine::{Command, EngineState, Stack},
-    Category, Example, IntoPipelineData, PipelineData, Record, ShellError, Signature, Span,
-    SyntaxShape, Type, Value,
-};
+use crate::database::{MEMORY_DB, SQLiteDatabase};
+use nu_engine::command_prelude::*;
 
 #[derive(Clone)]
 pub struct StorCreate;
@@ -17,7 +11,7 @@ impl Command for StorCreate {
 
     fn signature(&self) -> Signature {
         Signature::build("stor create")
-            .input_output_types(vec![(Type::Nothing, Type::Table(vec![]))])
+            .input_output_types(vec![(Type::Nothing, Type::table())])
             .required_named(
                 "table-name",
                 SyntaxShape::String,
@@ -34,7 +28,7 @@ impl Command for StorCreate {
             .category(Category::Database)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Create a table in the in-memory sqlite database."
     }
 
@@ -42,12 +36,19 @@ impl Command for StorCreate {
         vec!["sqlite", "storing", "table"]
     }
 
-    fn examples(&self) -> Vec<Example> {
-        vec![Example {
-            description: "Create an in-memory sqlite database with specified table name, column names, and column data types",
-            example: "stor create --table-name nudb --columns {bool1: bool, int1: int, float1: float, str1: str, datetime1: datetime}",
-            result: None,
-        }]
+    fn examples(&self) -> Vec<Example<'_>> {
+        vec![
+            Example {
+                description: "Create an in-memory sqlite database with specified table name, column names, and column data types",
+                example: "stor create --table-name nudb --columns {bool1: bool, int1: int, float1: float, str1: str, datetime1: datetime}",
+                result: None,
+            },
+            Example {
+                description: "Create an in-memory sqlite database with a json column",
+                example: "stor create --table-name files_with_md --columns {file: str, metadata: jsonb}",
+                result: None,
+            },
+        ]
     }
 
     fn run(
@@ -60,11 +61,14 @@ impl Command for StorCreate {
         let span = call.head;
         let table_name: Option<String> = call.get_flag(engine_state, stack, "table-name")?;
         let columns: Option<Record> = call.get_flag(engine_state, stack, "columns")?;
-        let db = Box::new(SQLiteDatabase::new(std::path::Path::new(MEMORY_DB), None));
+        let db = Box::new(SQLiteDatabase::new(
+            std::path::Path::new(MEMORY_DB),
+            engine_state.signals().clone(),
+        ));
 
         process(table_name, span, &db, columns)?;
         // dbg!(db.clone());
-        Ok(Value::custom_value(db, span).into_pipeline_data())
+        Ok(Value::custom(db, span).into_pipeline_data())
     }
 }
 
@@ -84,36 +88,38 @@ fn process(
     if let Ok(conn) = db.open_connection() {
         match columns {
             Some(record) => {
-                let mut create_stmt = format!(
-                    "CREATE TABLE {} ( id INTEGER NOT NULL PRIMARY KEY, ",
-                    new_table_name
-                );
+                let mut create_stmt = format!("CREATE TABLE {new_table_name} ( ");
                 for (column_name, column_datatype) in record {
-                    match column_datatype.coerce_str()?.as_ref() {
+                    match column_datatype.coerce_str()?.to_lowercase().as_ref() {
                         "int" => {
-                            create_stmt.push_str(&format!("{} INTEGER, ", column_name));
+                            create_stmt.push_str(&format!("{column_name} INTEGER, "));
                         }
                         "float" => {
-                            create_stmt.push_str(&format!("{} REAL, ", column_name));
+                            create_stmt.push_str(&format!("{column_name} REAL, "));
                         }
                         "str" => {
-                            create_stmt.push_str(&format!("{} VARCHAR(255), ", column_name));
+                            create_stmt.push_str(&format!("{column_name} VARCHAR(255), "));
                         }
 
                         "bool" => {
-                            create_stmt.push_str(&format!("{} BOOLEAN, ", column_name));
+                            create_stmt.push_str(&format!("{column_name} BOOLEAN, "));
                         }
                         "datetime" => {
                             create_stmt.push_str(&format!(
-                                "{} DATETIME DEFAULT(STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW')), ",
-                                column_name
+                                "{column_name} DATETIME DEFAULT(STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW')), "
                             ));
+                        }
+                        "json" => {
+                            create_stmt.push_str(&format!("{column_name} JSON, "));
+                        }
+                        "jsonb" => {
+                            create_stmt.push_str(&format!("{column_name} JSONB, "));
                         }
 
                         _ => {
                             return Err(ShellError::UnsupportedInput {
-                                msg: "unsupported column data type".into(),
-                                input: format!("{:?}", column_datatype),
+                                msg: "Unsupported column data type. Please use: int, float, str, bool, datetime, json, jsonb".into(),
+                                input: format!("{column_datatype:?}"),
                                 msg_span: column_datatype.span(),
                                 input_span: column_datatype.span(),
                             });
@@ -150,6 +156,8 @@ fn process(
 
 #[cfg(test)]
 mod test {
+    use nu_protocol::Signals;
+
     use super::*;
 
     #[test]
@@ -163,7 +171,10 @@ mod test {
     fn test_process_with_valid_parameters() {
         let table_name = Some("test_table".to_string());
         let span = Span::unknown();
-        let db = Box::new(SQLiteDatabase::new(std::path::Path::new(MEMORY_DB), None));
+        let db = Box::new(SQLiteDatabase::new(
+            std::path::Path::new(MEMORY_DB),
+            Signals::empty(),
+        ));
         let mut columns = Record::new();
         columns.insert(
             "int_column".to_string(),
@@ -179,7 +190,10 @@ mod test {
     fn test_process_with_missing_table_name() {
         let table_name = None;
         let span = Span::unknown();
-        let db = Box::new(SQLiteDatabase::new(std::path::Path::new(MEMORY_DB), None));
+        let db = Box::new(SQLiteDatabase::new(
+            std::path::Path::new(MEMORY_DB),
+            Signals::empty(),
+        ));
         let mut columns = Record::new();
         columns.insert(
             "int_column".to_string(),
@@ -189,32 +203,42 @@ mod test {
         let result = process(table_name, span, &db, Some(columns));
 
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("requires at table name"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("requires at table name")
+        );
     }
 
     #[test]
     fn test_process_with_missing_columns() {
         let table_name = Some("test_table".to_string());
         let span = Span::unknown();
-        let db = Box::new(SQLiteDatabase::new(std::path::Path::new(MEMORY_DB), None));
+        let db = Box::new(SQLiteDatabase::new(
+            std::path::Path::new(MEMORY_DB),
+            Signals::empty(),
+        ));
 
         let result = process(table_name, span, &db, None);
 
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("requires at least one column"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("requires at least one column")
+        );
     }
 
     #[test]
     fn test_process_with_unsupported_column_data_type() {
         let table_name = Some("test_table".to_string());
         let span = Span::unknown();
-        let db = Box::new(SQLiteDatabase::new(std::path::Path::new(MEMORY_DB), None));
+        let db = Box::new(SQLiteDatabase::new(
+            std::path::Path::new(MEMORY_DB),
+            Signals::empty(),
+        ));
         let mut columns = Record::new();
         let column_datatype = "bogus_data_type".to_string();
         columns.insert(

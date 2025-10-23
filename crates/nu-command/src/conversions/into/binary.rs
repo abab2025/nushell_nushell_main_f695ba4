@@ -1,15 +1,10 @@
-use nu_cmd_base::input_handler::{operate, CmdArgument};
-use nu_engine::CallExt;
-use nu_protocol::{
-    ast::{Call, CellPath},
-    engine::{Command, EngineState, Stack},
-    Category, Example, IntoPipelineData, PipelineData, ShellError, Signature, Span, SyntaxShape,
-    Type, Value,
-};
+use nu_cmd_base::input_handler::{CmdArgument, operate};
+use nu_engine::command_prelude::*;
 
-pub struct Arguments {
+struct Arguments {
     cell_paths: Option<Vec<CellPath>>,
     compact: bool,
+    little_endian: bool,
 }
 
 impl CmdArgument for Arguments {
@@ -19,9 +14,9 @@ impl CmdArgument for Arguments {
 }
 
 #[derive(Clone)]
-pub struct SubCommand;
+pub struct IntoBinary;
 
-impl Command for SubCommand {
+impl Command for IntoBinary {
     fn name(&self) -> &str {
         "into binary"
     }
@@ -36,11 +31,17 @@ impl Command for SubCommand {
                 (Type::Bool, Type::Binary),
                 (Type::Filesize, Type::Binary),
                 (Type::Date, Type::Binary),
-                (Type::Table(vec![]), Type::Table(vec![])),
-                (Type::Record(vec![]), Type::Record(vec![])),
+                (Type::table(), Type::table()),
+                (Type::record(), Type::record()),
             ])
             .allow_variants_without_examples(true) // TODO: supply exhaustive examples
             .switch("compact", "output without padding zeros", Some('c'))
+            .named(
+                "endian",
+                SyntaxShape::String,
+                "byte encode endian. Does not affect string, date or binary. In containers, only individual elements are affected. Available options: native(default), little, big",
+                Some('e'),
+            )
             .rest(
                 "rest",
                 SyntaxShape::CellPath,
@@ -49,7 +50,7 @@ impl Command for SubCommand {
             .category(Category::Conversions)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Convert value to a binary primitive."
     }
 
@@ -67,7 +68,7 @@ impl Command for SubCommand {
         into_binary(engine_state, stack, call, input)
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "convert string to a nushell binary primitive",
@@ -85,6 +86,22 @@ impl Command for SubCommand {
                 example: "1 | into binary",
                 result: Some(Value::binary(
                     i64::from(1).to_ne_bytes().to_vec(),
+                    Span::test_data(),
+                )),
+            },
+            Example {
+                description: "convert a number to a nushell binary primitive (big endian)",
+                example: "258 | into binary --endian big",
+                result: Some(Value::binary(
+                    i64::from(258).to_be_bytes().to_vec(),
+                    Span::test_data(),
+                )),
+            },
+            Example {
+                description: "convert a number to a nushell binary primitive (little endian)",
+                example: "258 | into binary --endian little",
+                result: Some(Value::binary(
+                    i64::from(258).to_le_bytes().to_vec(),
                     Span::test_data(),
                 )),
             },
@@ -133,37 +150,92 @@ fn into_binary(
     let cell_paths = call.rest(engine_state, stack, 0)?;
     let cell_paths = (!cell_paths.is_empty()).then_some(cell_paths);
 
-    match input {
-        PipelineData::ExternalStream { stdout: None, .. } => {
-            Ok(Value::binary(vec![], head).into_pipeline_data())
-        }
-        PipelineData::ExternalStream {
-            stdout: Some(stream),
-            ..
-        } => {
-            // TODO: in the future, we may want this to stream out, converting each to bytes
-            let output = stream.into_bytes()?;
-            Ok(Value::binary(output.item, head).into_pipeline_data())
-        }
-        _ => {
-            let args = Arguments {
-                cell_paths,
-                compact: call.has_flag(engine_state, stack, "compact")?,
-            };
-            operate(action, args, input, call.head, engine_state.ctrlc.clone())
-        }
+    if let PipelineData::ByteStream(stream, metadata) = input {
+        // Just set the type - that should be good enough
+        Ok(PipelineData::byte_stream(
+            stream.with_type(ByteStreamType::Binary),
+            metadata,
+        ))
+    } else {
+        let endian = call.get_flag::<Spanned<String>>(engine_state, stack, "endian")?;
+
+        let little_endian = if let Some(endian) = endian {
+            match endian.item.as_str() {
+                "native" => cfg!(target_endian = "little"),
+                "little" => true,
+                "big" => false,
+                _ => {
+                    return Err(ShellError::TypeMismatch {
+                        err_message: "Endian must be one of native, little, big".to_string(),
+                        span: endian.span,
+                    });
+                }
+            }
+        } else {
+            cfg!(target_endian = "little")
+        };
+
+        let args = Arguments {
+            cell_paths,
+            compact: call.has_flag(engine_state, stack, "compact")?,
+            little_endian,
+        };
+        operate(action, args, input, head, engine_state.signals())
     }
 }
 
-pub fn action(input: &Value, _args: &Arguments, span: Span) -> Value {
+fn action(input: &Value, args: &Arguments, span: Span) -> Value {
     let value = match input {
         Value::Binary { .. } => input.clone(),
-        Value::Int { val, .. } => Value::binary(val.to_ne_bytes().to_vec(), span),
-        Value::Float { val, .. } => Value::binary(val.to_ne_bytes().to_vec(), span),
-        Value::Filesize { val, .. } => Value::binary(val.to_ne_bytes().to_vec(), span),
+        Value::Int { val, .. } => Value::binary(
+            if args.little_endian {
+                val.to_le_bytes()
+            } else {
+                val.to_be_bytes()
+            }
+            .to_vec(),
+            span,
+        ),
+        Value::Float { val, .. } => Value::binary(
+            if args.little_endian {
+                val.to_le_bytes()
+            } else {
+                val.to_be_bytes()
+            }
+            .to_vec(),
+            span,
+        ),
+        Value::Filesize { val, .. } => Value::binary(
+            if args.little_endian {
+                val.get().to_le_bytes()
+            } else {
+                val.get().to_be_bytes()
+            }
+            .to_vec(),
+            span,
+        ),
         Value::String { val, .. } => Value::binary(val.as_bytes().to_vec(), span),
-        Value::Bool { val, .. } => Value::binary(i64::from(*val).to_ne_bytes().to_vec(), span),
-        Value::Duration { val, .. } => Value::binary(val.to_ne_bytes().to_vec(), span),
+        Value::Bool { val, .. } => Value::binary(
+            {
+                let as_int = i64::from(*val);
+                if args.little_endian {
+                    as_int.to_le_bytes()
+                } else {
+                    as_int.to_be_bytes()
+                }
+                .to_vec()
+            },
+            span,
+        ),
+        Value::Duration { val, .. } => Value::binary(
+            if args.little_endian {
+                val.to_le_bytes()
+            } else {
+                val.to_be_bytes()
+            }
+            .to_vec(),
+            span,
+        ),
         Value::Date { val, .. } => {
             Value::binary(val.format("%c").to_string().as_bytes().to_vec(), span)
         }
@@ -181,10 +253,10 @@ pub fn action(input: &Value, _args: &Arguments, span: Span) -> Value {
         ),
     };
 
-    if _args.compact {
+    if args.compact {
         let val_span = value.span();
         if let Value::Binary { val, .. } = value {
-            let val = if cfg!(target_endian = "little") {
+            let val = if args.little_endian {
                 match val.iter().rposition(|&x| x != 0) {
                     Some(idx) => &val[..idx + 1],
 
@@ -217,7 +289,7 @@ mod test {
     fn test_examples() {
         use crate::test_examples;
 
-        test_examples(SubCommand {})
+        test_examples(IntoBinary {})
     }
 
     #[rstest]
@@ -232,6 +304,7 @@ mod test {
             &Arguments {
                 cell_paths: None,
                 compact: true,
+                little_endian: cfg!(target_endian = "little"),
             },
             Span::test_data(),
         );

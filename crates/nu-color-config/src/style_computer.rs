@@ -1,16 +1,15 @@
-use crate::text_style::Alignment;
-use crate::{color_record_to_nustyle, lookup_ansi_color_style, TextStyle};
+use crate::{TextStyle, color_record_to_nustyle, lookup_ansi_color_style, text_style::Alignment};
 use nu_ansi_term::{Color, Style};
-use nu_engine::{env::get_config, eval_block};
+use nu_engine::ClosureEvalOnce;
 use nu_protocol::{
-    cli_error::CliError,
-    engine::{EngineState, Stack, StateWorkingSet},
-    IntoPipelineData, Value,
+    Span, Value,
+    engine::{Closure, EngineState, Stack},
+    report_shell_error,
 };
-use std::collections::HashMap;
-
-use nu_protocol::debugger::WithoutDebug;
-use std::fmt::{Debug, Formatter, Result};
+use std::{
+    collections::HashMap,
+    fmt::{Debug, Formatter, Result},
+};
 
 // ComputableStyle represents the valid user style types: a single color value, or a closure which
 // takes an input value and produces a color value. The latter represents a value which
@@ -18,7 +17,7 @@ use std::fmt::{Debug, Formatter, Result};
 #[derive(Debug, Clone)]
 pub enum ComputableStyle {
     Static(Style),
-    Closure(Value),
+    Closure(Closure, Span),
 }
 
 // An alias for the mapping used internally by StyleComputer.
@@ -56,53 +55,25 @@ impl<'a> StyleComputer<'a> {
             // Static values require no computation.
             Some(ComputableStyle::Static(s)) => *s,
             // Closures are run here.
-            Some(ComputableStyle::Closure(v)) => {
-                let span = v.span();
-                match v {
-                    Value::Closure { val, .. } => {
-                        let block = self.engine_state.get_block(val.block_id).clone();
-                        // Because captures_to_stack() clones, we don't need to use with_env() here
-                        // (contrast with_env() usage in `each` or `do`).
-                        let mut stack = self.stack.captures_to_stack(val.captures.clone());
+            Some(ComputableStyle::Closure(closure, span)) => {
+                let result = ClosureEvalOnce::new(self.engine_state, self.stack, closure.clone())
+                    .debug(false)
+                    .run_with_value(value.clone())
+                    .and_then(|data| data.into_value(*span));
 
-                        // Support 1-argument blocks as well as 0-argument blocks.
-                        if let Some(var) = block.signature.get_positional(0) {
-                            if let Some(var_id) = &var.var_id {
-                                stack.add_var(*var_id, value.clone());
-                            }
-                        }
-
-                        // Run the block.
-                        match eval_block::<WithoutDebug>(
-                            self.engine_state,
-                            &mut stack,
-                            &block,
-                            value.clone().into_pipeline_data(),
-                            false,
-                            false,
-                        ) {
-                            Ok(v) => {
-                                let value = v.into_value(span);
-                                // These should be the same color data forms supported by color_config.
-                                match value {
-                                    Value::Record { .. } => color_record_to_nustyle(&value),
-                                    Value::String { val, .. } => lookup_ansi_color_style(&val),
-                                    _ => Style::default(),
-                                }
-                            }
-                            // This is basically a copy of nu_cli::report_error(), but that isn't usable due to
-                            // dependencies. While crudely spitting out a bunch of errors like this is not ideal,
-                            // currently hook closure errors behave roughly the same.
-                            Err(e) => {
-                                eprintln!(
-                                    "Error: {:?}",
-                                    CliError(&e, &StateWorkingSet::new(self.engine_state))
-                                );
-                                Style::default()
-                            }
+                match result {
+                    Ok(value) => {
+                        // These should be the same color data forms supported by color_config.
+                        match value {
+                            Value::Record { .. } => color_record_to_nustyle(&value),
+                            Value::String { val, .. } => lookup_ansi_color_style(&val),
+                            _ => Style::default(),
                         }
                     }
-                    _ => Style::default(),
+                    Err(err) => {
+                        report_shell_error(self.engine_state, &err);
+                        Style::default()
+                    }
                 }
             }
             // There should be no other kinds of values (due to create_map() in config.rs filtering them out)
@@ -128,50 +99,51 @@ impl<'a> StyleComputer<'a> {
             Value::Nothing { .. } => TextStyle::with_style(Left, s),
             Value::Binary { .. } => TextStyle::with_style(Left, s),
             Value::CellPath { .. } => TextStyle::with_style(Left, s),
-            Value::Record { .. } | Value::List { .. } | Value::Block { .. } => {
-                TextStyle::with_style(Left, s)
+            Value::Record { .. } | Value::List { .. } => TextStyle::with_style(Left, s),
+            Value::Closure { .. } | Value::Custom { .. } | Value::Error { .. } => {
+                TextStyle::basic_left()
             }
-            Value::Closure { .. }
-            | Value::CustomValue { .. }
-            | Value::Error { .. }
-            | Value::LazyRecord { .. } => TextStyle::basic_left(),
         }
     }
 
     // The main constructor.
     pub fn from_config(engine_state: &'a EngineState, stack: &'a Stack) -> StyleComputer<'a> {
-        let config = get_config(engine_state, stack);
+        let config = stack.get_config(engine_state);
 
         // Create the hashmap
         #[rustfmt::skip]
         let mut map: StyleMapping = [
-            ("separator".to_string(), ComputableStyle::Static(Color::White.normal())),
+            ("separator".to_string(), ComputableStyle::Static(Color::Default.normal())),
             ("leading_trailing_space_bg".to_string(), ComputableStyle::Static(Style::default().on(Color::Rgb(128, 128, 128)))),
             ("header".to_string(), ComputableStyle::Static(Color::Green.bold())),
             ("empty".to_string(), ComputableStyle::Static(Color::Blue.normal())),
             ("bool".to_string(), ComputableStyle::Static(Color::LightCyan.normal())),
-            ("int".to_string(), ComputableStyle::Static(Color::White.normal())),
+            ("int".to_string(), ComputableStyle::Static(Color::Default.normal())),
             ("filesize".to_string(), ComputableStyle::Static(Color::Cyan.normal())),
-            ("duration".to_string(), ComputableStyle::Static(Color::White.normal())),
-            ("date".to_string(), ComputableStyle::Static(Color::Purple.normal())),
-            ("range".to_string(), ComputableStyle::Static(Color::White.normal())),
-            ("float".to_string(), ComputableStyle::Static(Color::White.normal())),
-            ("string".to_string(), ComputableStyle::Static(Color::White.normal())),
-            ("nothing".to_string(), ComputableStyle::Static(Color::White.normal())),
-            ("binary".to_string(), ComputableStyle::Static(Color::White.normal())),
-            ("cell-path".to_string(), ComputableStyle::Static(Color::White.normal())),
+            ("duration".to_string(), ComputableStyle::Static(Color::Default.normal())),
+            ("datetime".to_string(), ComputableStyle::Static(Color::Purple.normal())),
+            ("range".to_string(), ComputableStyle::Static(Color::Default.normal())),
+            ("float".to_string(), ComputableStyle::Static(Color::Default.normal())),
+            ("string".to_string(), ComputableStyle::Static(Color::Default.normal())),
+            ("nothing".to_string(), ComputableStyle::Static(Color::Default.normal())),
+            ("binary".to_string(), ComputableStyle::Static(Color::Default.normal())),
+            ("cell-path".to_string(), ComputableStyle::Static(Color::Default.normal())),
             ("row_index".to_string(), ComputableStyle::Static(Color::Green.bold())),
-            ("record".to_string(), ComputableStyle::Static(Color::White.normal())),
-            ("list".to_string(), ComputableStyle::Static(Color::White.normal())),
-            ("block".to_string(), ComputableStyle::Static(Color::White.normal())),
+            ("record".to_string(), ComputableStyle::Static(Color::Default.normal())),
+            ("list".to_string(), ComputableStyle::Static(Color::Default.normal())),
+            ("block".to_string(), ComputableStyle::Static(Color::Default.normal())),
             ("hints".to_string(), ComputableStyle::Static(Color::DarkGray.normal())),
-            ("search_result".to_string(), ComputableStyle::Static(Color::White.normal().on(Color::Red))),
+            ("search_result".to_string(), ComputableStyle::Static(Color::Default.normal().on(Color::Red))),
         ].into_iter().collect();
 
         for (key, value) in &config.color_config {
+            let span = value.span();
             match value {
-                Value::Closure { .. } => {
-                    map.insert(key.to_string(), ComputableStyle::Closure(value.clone()));
+                Value::Closure { val, .. } => {
+                    map.insert(
+                        key.to_string(),
+                        ComputableStyle::Closure(*val.clone(), span),
+                    );
                 }
                 Value::Record { .. } => {
                     map.insert(
@@ -198,7 +170,7 @@ impl<'a> StyleComputer<'a> {
 
 // Because EngineState doesn't have Debug (Dec 2022),
 // this incomplete representation must be used.
-impl<'a> Debug for StyleComputer<'a> {
+impl Debug for StyleComputer<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.debug_struct("StyleComputer")
             .field("map", &self.map)
@@ -252,7 +224,7 @@ fn test_computable_style_closure_basic() {
         ];
         let actual_repl = nu!(cwd: dirs.test(), nu_repl_code(&inp));
         assert_eq!(actual_repl.err, "");
-        assert_eq!(actual_repl.out, "[bell.obj, book.obj, candle.obj]");
+        assert_eq!(actual_repl.out, r#"["bell.obj", "book.obj", "candle.obj"]"#);
     });
 }
 
@@ -269,7 +241,11 @@ fn test_computable_style_closure_errors() {
     ];
     let actual_repl = nu!(nu_repl_code(&inp));
     // Check that the error was printed
-    assert!(actual_repl.err.contains("type mismatch for operator"));
+    assert!(
+        actual_repl
+            .err
+            .contains("nu::shell::operator_incompatible_types")
+    );
     // Check that the value was printed
     assert!(actual_repl.out.contains("bell"));
 }

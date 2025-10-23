@@ -105,3 +105,21 @@ fn do_not_show_hidden_commands() {
     let length: i32 = actual.out.parse().unwrap();
     assert_eq!(length, 0);
 }
+
+#[test]
+fn which_accepts_spread_list() {
+    let actual = nu!(r#"
+        let apps = [ls]; 
+        $apps | which ...$in | get command.0
+        "#);
+
+    assert_eq!(actual.out, "ls");
+}
+
+#[test]
+fn which_dedup_is_less_than_all() {
+    let all: i32 = nu!("which -a | length").out.parse().unwrap();
+    let dedup: i32 = nu!("which | length").out.parse().unwrap();
+
+    assert!(all >= dedup);
+}
