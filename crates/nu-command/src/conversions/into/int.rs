@@ -1,11 +1,7 @@
 use chrono::{FixedOffset, TimeZone};
-use nu_cmd_base::input_handler::{operate, CmdArgument};
-use nu_engine::CallExt;
-use nu_protocol::{
-    ast::{Call, CellPath},
-    engine::{Command, EngineState, Stack},
-    Category, Example, PipelineData, ShellError, Signature, Span, SyntaxShape, Type, Value,
-};
+use nu_cmd_base::input_handler::{CmdArgument, operate};
+use nu_engine::command_prelude::*;
+
 use nu_utils::get_system_locale;
 
 struct Arguments {
@@ -22,9 +18,9 @@ impl CmdArgument for Arguments {
 }
 
 #[derive(Clone)]
-pub struct SubCommand;
+pub struct IntoInt;
 
-impl Command for SubCommand {
+impl Command for IntoInt {
     fn name(&self) -> &str {
         "into int"
     }
@@ -40,8 +36,8 @@ impl Command for SubCommand {
                 (Type::Duration, Type::Int),
                 (Type::Filesize, Type::Int),
                 (Type::Binary, Type::Int),
-                (Type::Table(vec![]), Type::Table(vec![])),
-                (Type::Record(vec![]), Type::Record(vec![])),
+                (Type::table(), Type::table()),
+                (Type::record(), Type::record()),
                 (
                     Type::List(Box::new(Type::String)),
                     Type::List(Box::new(Type::Int)),
@@ -74,11 +70,12 @@ impl Command for SubCommand {
             ])
             .allow_variants_without_examples(true)
             .named("radix", SyntaxShape::Number, "radix of integer", Some('r'))
-            .named(
-                "endian",
-                SyntaxShape::String,
-                "byte encode endian, available options: native(default), little, big",
-                Some('e'),
+            .param(
+                Flag::new("endian")
+                    .short('e')
+                    .arg(SyntaxShape::String)
+                    .desc("byte encode endian, available options: native(default), little, big")
+                    .completion(Completion::new_list(&["native", "little", "big"])),
             )
             .switch(
                 "signed",
@@ -93,7 +90,7 @@ impl Command for SubCommand {
             .category(Category::Conversions)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Convert value to integer."
     }
 
@@ -145,7 +142,7 @@ impl Command for SubCommand {
                                 err_message: "Endian must be one of native, little, big"
                                     .to_string(),
                                 span,
-                            })
+                            });
                         }
                     },
                     _ => false,
@@ -162,10 +159,10 @@ impl Command for SubCommand {
             signed,
             cell_paths,
         };
-        operate(action, args, input, call.head, engine_state.ctrlc.clone())
+        operate(action, args, input, call.head, engine_state.signals())
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Convert string to int in table",
@@ -244,58 +241,59 @@ impl Command for SubCommand {
     }
 }
 
-fn action(input: &Value, args: &Arguments, span: Span) -> Value {
+fn action(input: &Value, args: &Arguments, head: Span) -> Value {
     let radix = args.radix;
     let signed = args.signed;
     let little_endian = args.little_endian;
     let val_span = input.span();
+
     match input {
         Value::Int { val: _, .. } => {
             if radix == 10 {
                 input.clone()
             } else {
-                convert_int(input, span, radix)
+                convert_int(input, head, radix)
             }
         }
-        Value::Filesize { val, .. } => Value::int(*val, span),
+        Value::Filesize { val, .. } => Value::int(val.get(), head),
         Value::Float { val, .. } => Value::int(
             {
                 if radix == 10 {
                     *val as i64
                 } else {
-                    match convert_int(&Value::int(*val as i64, span), span, radix).as_i64() {
+                    match convert_int(&Value::int(*val as i64, head), head, radix).as_int() {
                         Ok(v) => v,
                         _ => {
                             return Value::error(
                                 ShellError::CantConvert {
                                     to_type: "float".to_string(),
                                     from_type: "int".to_string(),
-                                    span,
+                                    span: head,
                                     help: None,
                                 },
-                                span,
-                            )
+                                head,
+                            );
                         }
                     }
                 }
             },
-            span,
+            head,
         ),
         Value::String { val, .. } => {
             if radix == 10 {
-                match int_from_string(val, span) {
-                    Ok(val) => Value::int(val, span),
-                    Err(error) => Value::error(error, span),
+                match int_from_string(val, head) {
+                    Ok(val) => Value::int(val, head),
+                    Err(error) => Value::error(error, head),
                 }
             } else {
-                convert_int(input, span, radix)
+                convert_int(input, head, radix)
             }
         }
         Value::Bool { val, .. } => {
             if *val {
-                Value::int(1, span)
+                Value::int(1, head)
             } else {
-                Value::int(0, span)
+                Value::int(0, head)
             }
         }
         Value::Date { val, .. } => {
@@ -314,15 +312,15 @@ fn action(input: &Value, args: &Arguments, span: Span) -> Value {
                     ShellError::IncorrectValue {
                         msg: "DateTime out of range for timestamp: 1677-09-21T00:12:43Z to 2262-04-11T23:47:16".to_string(),
                         val_span,
-                        call_span: span,
+                        call_span: head,
                     },
-                    span,
+                    head,
                 )
             } else {
-                Value::int(val.timestamp_nanos_opt().unwrap_or_default(), span)
+                Value::int(val.timestamp_nanos_opt().unwrap_or_default(), head)
             }
         }
-        Value::Duration { val, .. } => Value::int(*val, span),
+        Value::Duration { val, .. } => Value::int(*val, head),
         Value::Binary { val, .. } => {
             use byteorder::{BigEndian, ByteOrder, LittleEndian};
 
@@ -330,7 +328,7 @@ fn action(input: &Value, args: &Arguments, span: Span) -> Value {
             let size = val.len();
 
             if size == 0 {
-                return Value::int(0, span);
+                return Value::int(0, head);
             }
 
             if size > 8 {
@@ -338,22 +336,22 @@ fn action(input: &Value, args: &Arguments, span: Span) -> Value {
                     ShellError::IncorrectValue {
                         msg: format!("binary input is too large to convert to int ({size} bytes)"),
                         val_span,
-                        call_span: span,
+                        call_span: head,
                     },
-                    span,
+                    head,
                 );
             }
 
             match (little_endian, signed) {
-                (true, true) => Value::int(LittleEndian::read_int(&val, size), span),
-                (false, true) => Value::int(BigEndian::read_int(&val, size), span),
+                (true, true) => Value::int(LittleEndian::read_int(&val, size), head),
+                (false, true) => Value::int(BigEndian::read_int(&val, size), head),
                 (true, false) => {
                     while val.len() < 8 {
                         val.push(0);
                     }
                     val.resize(8, 0);
 
-                    Value::int(LittleEndian::read_i64(&val), span)
+                    Value::int(LittleEndian::read_i64(&val), head)
                 }
                 (false, false) => {
                     while val.len() < 8 {
@@ -361,7 +359,7 @@ fn action(input: &Value, args: &Arguments, span: Span) -> Value {
                     }
                     val.resize(8, 0);
 
-                    Value::int(BigEndian::read_i64(&val), span)
+                    Value::int(BigEndian::read_i64(&val), head)
                 }
             }
         }
@@ -372,10 +370,10 @@ fn action(input: &Value, args: &Arguments, span: Span) -> Value {
                 exp_input_type: "int, float, filesize, date, string, binary, duration, or bool"
                     .into(),
                 wrong_type: other.get_type().to_string(),
-                dst_span: span,
+                dst_span: head,
                 src_span: other.span(),
             },
-            span,
+            head,
         ),
     }
 }
@@ -407,7 +405,7 @@ fn convert_int(input: &Value, head: Span, radix: u32) -> Value {
                                 help: Some(e.to_string()),
                             },
                             head,
-                        )
+                        );
                     }
                 }
             }
@@ -460,7 +458,7 @@ fn int_from_string(a_string: &str, span: Span) -> Result<i64, ShellError> {
                         from_type: "string".to_string(),
                         span,
                         help: Some(r#"digits following "0b" can only be 0 or 1"#.to_string()),
-                    })
+                    });
                 }
             };
             Ok(num)
@@ -490,7 +488,7 @@ fn int_from_string(a_string: &str, span: Span) -> Result<i64, ShellError> {
                         from_type: "string".to_string(),
                         span,
                         help: Some(r#"octal digits following "0o" should be in 0-7"#.to_string()),
-                    })
+                    });
                 }
             };
             Ok(num)
@@ -525,7 +523,7 @@ mod test {
     fn test_examples() {
         use crate::test_examples;
 
-        test_examples(SubCommand {})
+        test_examples(IntoInt {})
     }
 
     #[test]

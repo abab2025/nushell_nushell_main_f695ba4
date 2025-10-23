@@ -1,15 +1,12 @@
-use nu_test_support::{nu, pipeline};
+use nu_test_support::nu;
 
 #[test]
 fn insert_the_column() {
-    let actual = nu!(
-        cwd: "tests/fixtures/formats", pipeline(
-        r#"
-            open cargo_sample.toml
-            | insert dev-dependencies.new_assertions "0.7.0"
-            | get dev-dependencies.new_assertions
-        "#
-    ));
+    let actual = nu!(cwd: "tests/fixtures/formats", r#"
+        open cargo_sample.toml
+        | insert dev-dependencies.new_assertions "0.7.0"
+        | get dev-dependencies.new_assertions
+    "#);
 
     assert_eq!(actual.out, "0.7.0");
 }
@@ -23,17 +20,16 @@ fn doesnt_convert_record_to_table() {
 
 #[test]
 fn insert_the_column_conflict() {
-    let actual = nu!(
-        cwd: "tests/fixtures/formats", pipeline(
-        r#"
-            open cargo_sample.toml
-            | insert dev-dependencies.pretty_assertions "0.7.0"
-        "#
-    ));
+    let actual = nu!(cwd: "tests/fixtures/formats", r#"
+        open cargo_sample.toml
+        | insert dev-dependencies.pretty_assertions "0.7.0"
+    "#);
 
-    assert!(actual
-        .err
-        .contains("column 'pretty_assertions' already exists"));
+    assert!(
+        actual
+            .err
+            .contains("column 'pretty_assertions' already exists")
+    );
 }
 
 #[test]
@@ -61,9 +57,11 @@ fn insert_at_end_of_list() {
 fn insert_past_end_of_list() {
     let actual = nu!("[1, 2, 3] | insert 5 abc");
 
-    assert!(actual
-        .err
-        .contains("can't insert at index (the next available index is 3)"));
+    assert!(
+        actual
+            .err
+            .contains("can't insert at index (the next available index is 3)")
+    );
 }
 
 #[test]
@@ -84,9 +82,11 @@ fn insert_at_end_of_list_stream() {
 fn insert_past_end_of_list_stream() {
     let actual = nu!("[1, 2, 3] | every 1 | insert 5 abc");
 
-    assert!(actual
-        .err
-        .contains("can't insert at index (the next available index is 3)"));
+    assert!(
+        actual
+            .err
+            .contains("can't insert at index (the next available index is 3)")
+    );
 }
 
 #[test]
@@ -96,21 +96,6 @@ fn insert_uses_enumerate_index() {
     );
 
     assert_eq!(actual.out, "[[index, a, b]; [0, 7, 8], [1, 6, 8]]");
-}
-
-#[test]
-fn insert_support_lazy_record() {
-    let actual =
-        nu!(r#"let x = (lazy make -c ["h"] -g {|a| $a | str upcase}); $x | insert a 10 | get a"#);
-    assert_eq!(actual.out, "10");
-}
-
-#[test]
-fn lazy_record_test_values() {
-    let actual = nu!(
-        r#"lazy make --columns ["haskell", "futures", "nushell"] --get-value { |lazything| $lazything + "!" } | values | length"#
-    );
-    assert_eq!(actual.out, "3");
 }
 
 #[test]
@@ -147,14 +132,14 @@ fn record_replacement_closure() {
     let actual = nu!("{ a: text } | insert b {|r| $r.a | str upcase } | to nuon");
     assert_eq!(actual.out, "{a: text, b: TEXT}");
 
-    let actual = nu!("{ a: text } | insert b { default TEXT } | to nuon");
+    let actual = nu!("{ a: text } | insert b { $in.a | str upcase } | to nuon");
     assert_eq!(actual.out, "{a: text, b: TEXT}");
 
     let actual = nu!("{ a: { b: 1 } } | insert a.c {|r| $r.a.b } | to nuon");
     assert_eq!(actual.out, "{a: {b: 1, c: 1}}");
 
-    let actual = nu!("{ a: { b: 1 } } | insert a.c { default 0 } | to nuon");
-    assert_eq!(actual.out, "{a: {b: 1, c: 0}}");
+    let actual = nu!("{ a: { b: 1 } } | insert a.c { $in.a.b } | to nuon");
+    assert_eq!(actual.out, "{a: {b: 1, c: 1}}");
 }
 
 #[test]
@@ -162,14 +147,14 @@ fn table_replacement_closure() {
     let actual = nu!("[[a]; [text]] | insert b {|r| $r.a | str upcase } | to nuon");
     assert_eq!(actual.out, "[[a, b]; [text, TEXT]]");
 
-    let actual = nu!("[[a]; [text]] | insert b { default TEXT } | to nuon");
+    let actual = nu!("[[a]; [text]] | insert b { $in.a | str upcase } | to nuon");
     assert_eq!(actual.out, "[[a, b]; [text, TEXT]]");
 
     let actual = nu!("[[b]; [1]] | wrap a | insert a.c {|r| $r.a.b } | to nuon");
     assert_eq!(actual.out, "[[a]; [{b: 1, c: 1}]]");
 
-    let actual = nu!("[[b]; [1]] | wrap a | insert a.c { default 0 } | to nuon");
-    assert_eq!(actual.out, "[[a]; [{b: 1, c: 0}]]");
+    let actual = nu!("[[b]; [1]] | wrap a | insert a.c { $in.a.b } | to nuon");
+    assert_eq!(actual.out, "[[a]; [{b: 1, c: 1}]]");
 }
 
 #[test]
@@ -191,6 +176,6 @@ fn list_stream_replacement_closure() {
     let actual = nu!("[[a]; [text]] | every 1 | insert b {|r| $r.a | str upcase } | to nuon");
     assert_eq!(actual.out, "[[a, b]; [text, TEXT]]");
 
-    let actual = nu!("[[a]; [text]] | every 1 | insert b { default TEXT } | to nuon");
+    let actual = nu!("[[a]; [text]] | every 1 | insert b { $in.a | str upcase } | to nuon");
     assert_eq!(actual.out, "[[a, b]; [text, TEXT]]");
 }

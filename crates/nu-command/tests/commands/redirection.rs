@@ -1,4 +1,4 @@
-use nu_test_support::fs::{file_contents, Stub::FileWithContent};
+use nu_test_support::fs::{Stub::FileWithContent, file_contents};
 use nu_test_support::nu;
 use nu_test_support::playground::Playground;
 
@@ -119,7 +119,6 @@ fn separate_redirection() {
 
 #[test]
 fn same_target_redirection_with_too_much_stderr_not_hang_nushell() {
-    use nu_test_support::pipeline;
     use nu_test_support::playground::Playground;
     Playground::setup("external with many stderr message", |dirs, sandbox| {
         let bytes: usize = 81920;
@@ -127,16 +126,12 @@ fn same_target_redirection_with_too_much_stderr_not_hang_nushell() {
         for _ in 0..bytes {
             large_file_body.push('a');
         }
-        sandbox.with_files(vec![FileWithContent("a_large_file.txt", &large_file_body)]);
+        sandbox.with_files(&[FileWithContent("a_large_file.txt", &large_file_body)]);
 
-        nu!(
-            cwd: dirs.test(), pipeline(
-                "
-                $env.LARGE = (open --raw a_large_file.txt);
-                nu --testbin echo_env_stderr LARGE out+err> another_large_file.txt
-                "
-            ),
-        );
+        nu!(cwd: dirs.test(), "
+        $env.LARGE = (open --raw a_large_file.txt);
+        nu --testbin echo_env_stderr LARGE out+err> another_large_file.txt
+        ");
 
         let expected_file = dirs.test().join("another_large_file.txt");
         let actual = file_contents(expected_file);
@@ -145,14 +140,10 @@ fn same_target_redirection_with_too_much_stderr_not_hang_nushell() {
         // not hangs in append mode either.
         let cloned_body = large_file_body.clone();
         large_file_body.push_str(&format!("\n{cloned_body}"));
-        nu!(
-            cwd: dirs.test(), pipeline(
-                "
-                $env.LARGE = (open --raw a_large_file.txt);
-                nu --testbin echo_env_stderr LARGE out+err>> another_large_file.txt
-                "
-            ),
-        );
+        nu!(cwd: dirs.test(), "
+        $env.LARGE = (open --raw a_large_file.txt);
+        nu --testbin echo_env_stderr LARGE out+err>> another_large_file.txt
+        ");
         let expected_file = dirs.test().join("another_large_file.txt");
         let actual = file_contents(expected_file);
         assert_eq!(actual, format!("{large_file_body}\n"));
@@ -164,7 +155,7 @@ fn redirection_keep_exit_codes() {
     Playground::setup("redirection preserves exit code", |dirs, _| {
         let out = nu!(
             cwd: dirs.test(),
-            "do -i { nu --testbin fail e> a.txt } | complete | get exit_code"
+            "nu --testbin fail e> a.txt | complete | get exit_code"
         );
         // needs to use contains "1", because it complete will output `Some(RawStream)`.
         assert!(out.out.contains('1'));
@@ -220,7 +211,7 @@ fn redirection_with_pipeline_works() {
             let script_body = r"echo message";
             let expect_body = "message";
 
-            sandbox.with_files(vec![FileWithContent("test.sh", script_body)]);
+            sandbox.with_files(&[FileWithContent("test.sh", script_body)]);
 
             let actual = nu!(
                 cwd: dirs.test(),
@@ -358,7 +349,7 @@ fn redirection_with_out_pipe() {
             r#"$env.BAZ = "message"; nu --testbin echo_env_mixed out-err BAZ BAZ err> tmp_file | str length"#,
         );
 
-        assert_eq!(actual.out, "8");
+        assert_eq!(actual.out, "7");
         // check for stderr redirection file.
         let expected_out_file = dirs.test().join("tmp_file");
         let actual_len = file_contents(expected_out_file).len();
@@ -376,7 +367,7 @@ fn redirection_with_err_pipe() {
             r#"$env.BAZ = "message"; nu --testbin echo_env_mixed out-err BAZ BAZ out> tmp_file e>| str length"#,
         );
 
-        assert_eq!(actual.out, "8");
+        assert_eq!(actual.out, "7");
         // check for stdout redirection file.
         let expected_out_file = dirs.test().join("tmp_file");
         let actual_len = file_contents(expected_out_file).len();
@@ -392,7 +383,7 @@ fn no_redirection_with_outerr_pipe() {
                 cwd: dirs.test(),
                 &format!("echo 3 {redirect_type} a.txt o+e>| str length")
             );
-            assert!(actual.err.contains("not allowed to use with redirection"));
+            assert!(actual.err.contains("Multiple redirections provided"));
             assert!(
                 !dirs.test().join("a.txt").exists(),
                 "No file should be created on error"
@@ -404,7 +395,7 @@ fn no_redirection_with_outerr_pipe() {
             cwd: dirs.test(),
             "echo 3 o> a.txt e> b.txt o+e>| str length"
         );
-        assert!(actual.err.contains("not allowed to use with redirection"));
+        assert!(actual.err.contains("Multiple redirections provided"));
         assert!(
             !dirs.test().join("a.txt").exists(),
             "No file should be created on error"
@@ -423,7 +414,7 @@ fn no_duplicate_redirection() {
             cwd: dirs.test(),
             "echo 3 o> a.txt o> a.txt"
         );
-        assert!(actual.err.contains("Redirection can be set only once"));
+        assert!(actual.err.contains("Multiple redirections provided"));
         assert!(
             !dirs.test().join("a.txt").exists(),
             "No file should be created on error"
@@ -432,10 +423,206 @@ fn no_duplicate_redirection() {
             cwd: dirs.test(),
             "echo 3 e> a.txt e> a.txt"
         );
-        assert!(actual.err.contains("Redirection can be set only once"));
+        assert!(actual.err.contains("Multiple redirections provided"));
         assert!(
             !dirs.test().join("a.txt").exists(),
             "No file should be created on error"
         );
     });
+}
+
+#[rstest::rstest]
+#[case("let", "out>")]
+#[case("let", "err>")]
+#[case("let", "out+err>")]
+#[case("mut", "out>")]
+#[case("mut", "err>")]
+#[case("mut", "out+err>")]
+fn file_redirection_in_let_and_mut(#[case] keyword: &str, #[case] redir: &str) {
+    Playground::setup("file redirection in let and mut", |dirs, _| {
+        let actual = nu!(
+            cwd: dirs.test(),
+            format!("$env.BAZ = 'foo'; {keyword} v = nu --testbin echo_env_mixed out-err BAZ BAZ {redir} result.txt")
+        );
+        assert!(actual.status.success());
+        assert!(file_contents(dirs.test().join("result.txt")).contains("foo"));
+    })
+}
+
+#[rstest::rstest]
+#[case("let", "err>|", "foo3")]
+#[case("let", "out+err>|", "7")]
+#[case("mut", "err>|", "foo3")]
+#[case("mut", "out+err>|", "7")]
+fn pipe_redirection_in_let_and_mut(
+    #[case] keyword: &str,
+    #[case] redir: &str,
+    #[case] output: &str,
+) {
+    let actual = nu!(format!(
+        "$env.BAZ = 'foo'; {keyword} v = nu --testbin echo_env_mixed out-err BAZ BAZ {redir} str length; $v"
+    ));
+    assert_eq!(actual.out, output);
+}
+
+#[rstest::rstest]
+#[case("o>", "bar")]
+#[case("e>", "baz")]
+#[case("o+e>", "bar\nbaz")] // in subexpression, the stderr is go to the terminal
+fn subexpression_redirection(#[case] redir: &str, #[case] stdout_file_body: &str) {
+    Playground::setup("file redirection with subexpression", |dirs, _| {
+        let actual = nu!(
+            cwd: dirs.test(),
+            format!("$env.BAR = 'bar'; $env.BAZ = 'baz'; (nu --testbin echo_env_mixed out-err BAR BAZ) {redir} result.txt")
+        );
+        assert!(actual.status.success());
+        assert_eq!(
+            file_contents(dirs.test().join("result.txt")).trim(),
+            stdout_file_body
+        );
+    })
+}
+
+#[rstest::rstest]
+#[case("o>", "bar")]
+#[case("e>", "baz")]
+#[case("o+e>", "bar\nbaz")]
+fn file_redirection_in_if_true(#[case] redir: &str, #[case] stdout_file_body: &str) {
+    Playground::setup("file redirection if true block", |dirs, _| {
+        let actual = nu!(
+            cwd: dirs.test(),
+          format!("$env.BAR = 'bar'; $env.BAZ = 'baz'; if true {{ nu --testbin echo_env_mixed out-err BAR BAZ }} {redir} result.txt")
+        );
+        assert!(actual.status.success());
+        assert_eq!(
+            file_contents(dirs.test().join("result.txt")).trim(),
+            stdout_file_body
+        );
+    })
+}
+
+#[rstest::rstest]
+#[case(true, "hey")]
+#[case(false, "ho")]
+fn file_redirection_in_if_else(#[case] cond: bool, #[case] stdout_file_body: &str) {
+    Playground::setup("file redirection if-else block", |dirs, _| {
+        let actual = nu!(
+            cwd: dirs.test(),
+            format!("if {cond} {{ echo 'hey' }} else {{ echo 'ho' }} out> result.txt")
+        );
+        assert!(actual.status.success());
+        assert_eq!(
+            file_contents(dirs.test().join("result.txt")).trim(),
+            stdout_file_body
+        );
+    })
+}
+
+#[rstest::rstest]
+#[case("o>", "bar")]
+#[case("e>", "baz")]
+#[case("o+e>", "bar\nbaz")]
+fn file_redirection_in_try_catch(#[case] redir: &str, #[case] stdout_file_body: &str) {
+    Playground::setup("file redirection try-catch block", |dirs, _| {
+        let actual = nu!(
+            cwd: dirs.test(),
+            format!("$env.BAR = 'bar'; $env.BAZ = 'baz'; try {{ 1/0 }} catch {{ nu --testbin echo_env_mixed out-err BAR BAZ }} {redir} result.txt")
+        );
+        assert!(actual.status.success());
+        assert_eq!(
+            file_contents(dirs.test().join("result.txt")).trim(),
+            stdout_file_body
+        );
+    })
+}
+
+#[rstest::rstest]
+fn file_redirection_where_closure() {
+    Playground::setup("file redirection where closure", |dirs, _| {
+        let actual = nu!(
+            cwd: dirs.test(),
+            format!("echo foo bar | where {{|x| $x | str contains 'f'}} out> result.txt")
+        );
+        assert!(actual.status.success());
+        assert_eq!(file_contents(dirs.test().join("result.txt")).trim(), "foo");
+    })
+}
+
+#[rstest::rstest]
+fn file_redirection_match_block() {
+    Playground::setup("file redirection match block", |dirs, _| {
+        let actual = nu!(
+            cwd: dirs.test(),
+            format!("match 3 {{ 1 => 'foo', 3 => 'bar' }} out> result.txt")
+        );
+        assert!(actual.status.success());
+        assert_eq!(file_contents(dirs.test().join("result.txt")).trim(), "bar");
+    })
+}
+
+#[rstest::rstest]
+fn file_redirection_pattern_match_block() {
+    Playground::setup("file redirection pattern match block", |dirs, _| {
+        let actual = nu!(
+            cwd: dirs.test(),
+            format!("let foo = {{ name: 'bar' }}; match $foo {{ {{ name: 'bar' }} => 'baz' }} out> result.txt")
+        );
+        assert!(actual.status.success());
+        assert_eq!(file_contents(dirs.test().join("result.txt")).trim(), "baz");
+    })
+}
+
+#[rstest::rstest]
+fn file_redirection_each_block() {
+    Playground::setup("file redirection each block", |dirs, _| {
+        let actual = nu!(
+            cwd: dirs.test(),
+            format!("[1 2 3] | each {{ $in + 1 }} out> result.txt")
+        );
+        assert!(actual.status.success());
+        assert_eq!(
+            file_contents(dirs.test().join("result.txt")).trim(),
+            "2\n3\n4"
+        );
+    })
+}
+
+#[rstest::rstest]
+fn file_redirection_do_block_with_return() {
+    Playground::setup("file redirection do block with return", |dirs, _| {
+        let actual = nu!(
+            cwd: dirs.test(),
+            format!("do {{|x| return ($x + 1); return $x}} 4 out> result.txt")
+        );
+        assert!(actual.status.success());
+        assert_eq!(file_contents(dirs.test().join("result.txt")).trim(), "5");
+    })
+}
+
+#[rstest::rstest]
+fn file_redirection_while_block() {
+    Playground::setup("file redirection on while", |dirs, _| {
+        let actual = nu!(
+            cwd: dirs.test(),
+            format!("mut x = 0; while $x < 3 {{ $x = $x + 1; echo $x }} o> result.txt")
+        );
+        // Why the discrepancy to `for` behaviour?
+        assert!(actual.status.success());
+        assert_eq!(file_contents(dirs.test().join("result.txt")), "");
+    })
+}
+
+#[rstest::rstest]
+fn file_redirection_not_allowed_on_for() {
+    Playground::setup("file redirection disallowed on for", |dirs, _| {
+        let actual = nu!(
+            cwd: dirs.test(),
+            format!("for $it in [1 2 3] {{ echo $in + 1 }} out> result.txt")
+        );
+        assert!(!actual.status.success());
+        assert!(
+            actual.err.contains("Redirection can not be used with for"),
+            "Should fail"
+        );
+    })
 }

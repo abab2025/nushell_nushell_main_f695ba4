@@ -1,11 +1,8 @@
 use super::super::SQLiteDatabase;
 use crate::database::values::definitions::{db_row::DbRow, db_table::DbTable};
-use nu_protocol::{
-    ast::Call,
-    engine::{Command, EngineState, Stack},
-    record, Category, Example, PipelineData, Record, ShellError, Signature, Span, Type, Value,
-};
+use nu_engine::command_prelude::*;
 use rusqlite::Connection;
+
 #[derive(Clone)]
 pub struct SchemaDb;
 
@@ -20,11 +17,11 @@ impl Command for SchemaDb {
             .category(Category::Database)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Show the schema of a SQLite database."
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![Example {
             description: "Show the schema of a SQLite database",
             example: r#"open foo.db | schema"#,
@@ -82,7 +79,7 @@ impl Command for SchemaDb {
 
         // TODO: add views and triggers
 
-        Ok(PipelineData::Value(Value::record(record, span), None))
+        Ok(PipelineData::value(Value::record(record, span), None))
     }
 }
 

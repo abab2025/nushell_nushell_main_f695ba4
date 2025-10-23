@@ -1,8 +1,5 @@
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, IntoPipelineData, PipelineData, ShellError, Signature, Type, Value,
-};
+use nu_engine::command_prelude::*;
+use uucore::{localized_help_template, translate};
 
 #[derive(Clone)]
 pub struct Whoami;
@@ -12,7 +9,7 @@ impl Command for Whoami {
         "whoami"
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Get the current username using uutils/coreutils whoami."
     }
 
@@ -34,23 +31,26 @@ impl Command for Whoami {
         call: &Call,
         _input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
+        // setup the uutils error translation
+        let _ = localized_help_template("touch");
+
         let output = match uu_whoami::whoami() {
             Ok(username) => username.to_string_lossy().to_string(),
             Err(e) => {
                 return Err(ShellError::GenericError {
-                    error: "Failed to get username".into(),
-                    msg: e.to_string(),
+                    error: format!("{e}"),
+                    msg: translate!(&e.to_string()),
                     span: Some(call.head),
                     help: None,
                     inner: vec![],
-                })
+                });
             }
         };
 
         Ok(Value::string(output, call.head).into_pipeline_data())
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![Example {
             description: "Get the current username",
             example: "whoami",

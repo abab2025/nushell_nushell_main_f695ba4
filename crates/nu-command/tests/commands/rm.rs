@@ -1,14 +1,18 @@
-use nu_test_support::fs::{files_exist_at, Stub::EmptyFile};
+#[cfg(not(windows))]
+use nu_path::AbsolutePath;
+use nu_test_support::fs::{Stub::EmptyFile, files_exist_at};
 use nu_test_support::nu;
 use nu_test_support::playground::Playground;
 use rstest::rstest;
+#[cfg(not(windows))]
 use std::fs;
-use std::path::Path;
+#[cfg(windows)]
+use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
 
 #[test]
 fn removes_a_file() {
     Playground::setup("rm_test_1", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("i_will_be_deleted.txt")]);
+        sandbox.with_files(&[EmptyFile("i_will_be_deleted.txt")]);
 
         nu!(
             cwd: dirs.root(),
@@ -26,17 +30,17 @@ fn removes_files_with_wildcard() {
     Playground::setup("rm_test_2", |dirs, sandbox| {
         sandbox
             .within("src")
-            .with_files(vec![
+            .with_files(&[
                 EmptyFile("cli.rs"),
                 EmptyFile("lib.rs"),
                 EmptyFile("prelude.rs"),
             ])
             .within("src/parser")
-            .with_files(vec![EmptyFile("parse.rs"), EmptyFile("parser.rs")])
+            .with_files(&[EmptyFile("parse.rs"), EmptyFile("parser.rs")])
             .within("src/parser/parse")
-            .with_files(vec![EmptyFile("token_tree.rs")])
+            .with_files(&[EmptyFile("token_tree.rs")])
             .within("src/parser/hir")
-            .with_files(vec![
+            .with_files(&[
                 EmptyFile("baseline_parse.rs"),
                 EmptyFile("baseline_parse_tokens.rs"),
             ]);
@@ -47,7 +51,7 @@ fn removes_files_with_wildcard() {
         );
 
         assert!(!files_exist_at(
-            vec![
+            &[
                 "src/parser/parse/token_tree.rs",
                 "src/parser/hir/baseline_parse.rs",
                 "src/parser/hir/baseline_parse_tokens.rs"
@@ -67,17 +71,17 @@ fn removes_deeply_nested_directories_with_wildcard_and_recursive_flag() {
     Playground::setup("rm_test_3", |dirs, sandbox| {
         sandbox
             .within("src")
-            .with_files(vec![
+            .with_files(&[
                 EmptyFile("cli.rs"),
                 EmptyFile("lib.rs"),
                 EmptyFile("prelude.rs"),
             ])
             .within("src/parser")
-            .with_files(vec![EmptyFile("parse.rs"), EmptyFile("parser.rs")])
+            .with_files(&[EmptyFile("parse.rs"), EmptyFile("parser.rs")])
             .within("src/parser/parse")
-            .with_files(vec![EmptyFile("token_tree.rs")])
+            .with_files(&[EmptyFile("token_tree.rs")])
             .within("src/parser/hir")
-            .with_files(vec![
+            .with_files(&[
                 EmptyFile("baseline_parse.rs"),
                 EmptyFile("baseline_parse_tokens.rs"),
             ]);
@@ -88,7 +92,7 @@ fn removes_deeply_nested_directories_with_wildcard_and_recursive_flag() {
         );
 
         assert!(!files_exist_at(
-            vec!["src/parser/parse", "src/parser/hir"],
+            &["src/parser/parse", "src/parser/hir"],
             dirs.test()
         ));
     })
@@ -109,7 +113,7 @@ fn removes_directory_contents_without_recursive_flag_if_empty() {
 #[test]
 fn removes_directory_contents_with_recursive_flag() {
     Playground::setup("rm_test_5", |dirs, sandbox| {
-        sandbox.with_files(vec![
+        sandbox.with_files(&[
             EmptyFile("yehuda.txt"),
             EmptyFile("jttxt"),
             EmptyFile("andres.txt"),
@@ -127,7 +131,7 @@ fn removes_directory_contents_with_recursive_flag() {
 #[test]
 fn errors_if_attempting_to_delete_a_directory_with_content_without_recursive_flag() {
     Playground::setup("rm_test_6", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("some_empty_file.txt")]);
+        sandbox.with_files(&[EmptyFile("some_empty_file.txt")]);
         let actual = nu!(
             cwd: dirs.root(),
             "rm rm_test_6"
@@ -143,7 +147,7 @@ fn errors_if_attempting_to_delete_home() {
     Playground::setup("rm_test_8", |dirs, _| {
         let actual = nu!(
             cwd: dirs.root(),
-            "$env.HOME = myhome ; rm -rf ~"
+            "$env.HOME = 'myhome' ; rm -rf ~"
         );
 
         assert!(actual.err.contains("please use -I or -i"));
@@ -179,11 +183,11 @@ fn removes_multiple_directories() {
     Playground::setup("rm_test_9", |dirs, sandbox| {
         sandbox
             .within("src")
-            .with_files(vec![EmptyFile("a.rs"), EmptyFile("b.rs")])
+            .with_files(&[EmptyFile("a.rs"), EmptyFile("b.rs")])
             .within("src/cli")
-            .with_files(vec![EmptyFile("c.rs"), EmptyFile("d.rs")])
+            .with_files(&[EmptyFile("c.rs"), EmptyFile("d.rs")])
             .within("test")
-            .with_files(vec![EmptyFile("a_test.rs"), EmptyFile("b_test.rs")]);
+            .with_files(&[EmptyFile("a_test.rs"), EmptyFile("b_test.rs")]);
 
         nu!(
             cwd: dirs.test(),
@@ -200,7 +204,7 @@ fn removes_multiple_directories() {
 #[test]
 fn removes_multiple_files() {
     Playground::setup("rm_test_10", |dirs, sandbox| {
-        sandbox.with_files(vec![
+        sandbox.with_files(&[
             EmptyFile("yehuda.txt"),
             EmptyFile("jttxt"),
             EmptyFile("andres.txt"),
@@ -221,7 +225,7 @@ fn removes_multiple_files() {
 #[test]
 fn removes_multiple_files_with_asterisks() {
     Playground::setup("rm_test_11", |dirs, sandbox| {
-        sandbox.with_files(vec![
+        sandbox.with_files(&[
             EmptyFile("yehuda.txt"),
             EmptyFile("jt.txt"),
             EmptyFile("andres.toml"),
@@ -242,7 +246,7 @@ fn removes_multiple_files_with_asterisks() {
 #[test]
 fn allows_doubly_specified_file() {
     Playground::setup("rm_test_12", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("yehuda.txt"), EmptyFile("jt.toml")]);
+        sandbox.with_files(&[EmptyFile("yehuda.txt"), EmptyFile("jt.toml")]);
 
         let actual = nu!(
             cwd: dirs.test(),
@@ -260,7 +264,7 @@ fn allows_doubly_specified_file() {
 #[test]
 fn remove_files_from_two_parents_up_using_multiple_dots_and_glob() {
     Playground::setup("rm_test_13", |dirs, sandbox| {
-        sandbox.with_files(vec![
+        sandbox.with_files(&[
             EmptyFile("yehuda.txt"),
             EmptyFile("jt.txt"),
             EmptyFile("kevin.txt"),
@@ -274,7 +278,7 @@ fn remove_files_from_two_parents_up_using_multiple_dots_and_glob() {
         );
 
         assert!(!files_exist_at(
-            vec!["yehuda.txt", "jttxt", "kevin.txt"],
+            &["yehuda.txt", "jttxt", "kevin.txt"],
             dirs.test()
         ));
     })
@@ -295,37 +299,37 @@ fn no_errors_if_attempting_to_delete_non_existent_file_with_f_flag() {
 #[test]
 fn rm_wildcard_keeps_dotfiles() {
     Playground::setup("rm_test_15", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("foo"), EmptyFile(".bar")]);
+        sandbox.with_files(&[EmptyFile("foo"), EmptyFile(".bar")]);
 
         nu!(
             cwd: dirs.test(),
             r#"rm *"#
         );
 
-        assert!(!files_exist_at(vec!["foo"], dirs.test()));
-        assert!(files_exist_at(vec![".bar"], dirs.test()));
+        assert!(!files_exist_at(&["foo"], dirs.test()));
+        assert!(files_exist_at(&[".bar"], dirs.test()));
     })
 }
 
 #[test]
 fn rm_wildcard_leading_dot_deletes_dotfiles() {
     Playground::setup("rm_test_16", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("foo"), EmptyFile(".bar")]);
+        sandbox.with_files(&[EmptyFile("foo"), EmptyFile(".bar")]);
 
         nu!(
             cwd: dirs.test(),
             "rm .*"
         );
 
-        assert!(files_exist_at(vec!["foo"], dirs.test()));
-        assert!(!files_exist_at(vec![".bar"], dirs.test()));
+        assert!(files_exist_at(&["foo"], dirs.test()));
+        assert!(!files_exist_at(&[".bar"], dirs.test()));
     })
 }
 
 #[test]
 fn removes_files_with_case_sensitive_glob_matches_by_default() {
     Playground::setup("glob_test", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("A0"), EmptyFile("a1")]);
+        sandbox.with_files(&[EmptyFile("A0"), EmptyFile("a1")]);
 
         nu!(
             cwd: dirs.root(),
@@ -343,7 +347,7 @@ fn removes_files_with_case_sensitive_glob_matches_by_default() {
 #[test]
 fn remove_ignores_ansi() {
     Playground::setup("rm_test_ansi", |_dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("test.txt")]);
+        sandbox.with_files(&[EmptyFile("test.txt")]);
 
         let actual = nu!(
             cwd: sandbox.cwd(),
@@ -358,7 +362,7 @@ fn removes_symlink() {
     let symlink_target = "symlink_target";
     let symlink = "symlink";
     Playground::setup("rm_test_symlink", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile(symlink_target)]);
+        sandbox.with_files(&[EmptyFile(symlink_target)]);
 
         #[cfg(not(windows))]
         std::os::unix::fs::symlink(dirs.test().join(symlink_target), dirs.test().join(symlink))
@@ -392,7 +396,7 @@ fn removes_symlink_pointing_to_directory() {
 #[test]
 fn removes_file_after_cd() {
     Playground::setup("rm_after_cd", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("delete.txt")]);
+        sandbox.with_files(&[EmptyFile("delete.txt")]);
 
         nu!(
             cwd: dirs.root(),
@@ -404,17 +408,20 @@ fn removes_file_after_cd() {
     })
 }
 
+#[cfg(not(windows))]
 struct Cleanup<'a> {
-    dir_to_clean: &'a Path,
+    dir_to_clean: &'a AbsolutePath,
 }
 
-fn set_dir_read_only(directory: &Path, read_only: bool) {
+#[cfg(not(windows))]
+fn set_dir_read_only(directory: &AbsolutePath, read_only: bool) {
     let mut permissions = fs::metadata(directory).unwrap().permissions();
     permissions.set_readonly(read_only);
     fs::set_permissions(directory, permissions).expect("failed to set directory permissions");
 }
 
-impl<'a> Drop for Cleanup<'a> {
+#[cfg(not(windows))]
+impl Drop for Cleanup<'_> {
     /// Restores write permissions to the given directory so that the Playground can be successfully
     /// cleaned up.
     fn drop(&mut self) {
@@ -431,11 +438,11 @@ fn rm_prints_filenames_on_error() {
     Playground::setup("rm_prints_filenames_on_error", |dirs, sandbox| {
         let file_names = vec!["test1.txt", "test2.txt"];
 
-        let with_files = file_names
+        let with_files: Vec<_> = file_names
             .iter()
             .map(|file_name| EmptyFile(file_name))
             .collect();
-        sandbox.with_files(with_files);
+        sandbox.with_files(&with_files);
 
         let test_dir = dirs.test();
 
@@ -447,16 +454,10 @@ fn rm_prints_filenames_on_error() {
         // This rm is expected to fail, and stderr output indicating so is also expected.
         let actual = nu!(cwd: test_dir, "rm test*.txt");
 
-        assert!(files_exist_at(file_names.clone(), test_dir));
+        assert!(files_exist_at(&file_names, test_dir));
         for file_name in file_names {
-            let path = test_dir.join(file_name);
-            let substr = format!("Could not delete {}", path.to_string_lossy());
-            assert!(
-                actual.err.contains(&substr),
-                "Matching: {}\n=== Command stderr:\n{}\n=== End stderr",
-                substr,
-                actual.err
-            );
+            assert!(actual.err.contains("nu::shell::io::permission_denied"));
+            assert!(actual.err.contains(file_name));
         }
     });
 }
@@ -467,7 +468,7 @@ fn rm_files_inside_glob_metachars_dir() {
         let sub_dir = "test[]";
         sandbox
             .within(sub_dir)
-            .with_files(vec![EmptyFile("test_file.txt")]);
+            .with_files(&[EmptyFile("test_file.txt")]);
 
         let actual = nu!(
             cwd: dirs.test().join(sub_dir),
@@ -476,7 +477,7 @@ fn rm_files_inside_glob_metachars_dir() {
 
         assert!(actual.err.is_empty());
         assert!(!files_exist_at(
-            vec!["test_file.txt"],
+            &["test_file.txt"],
             dirs.test().join(sub_dir)
         ));
     });
@@ -489,25 +490,29 @@ fn rm_files_inside_glob_metachars_dir() {
 #[case("a][c")]
 fn rm_files_with_glob_metachars(#[case] src_name: &str) {
     Playground::setup("rm_files_with_glob_metachars", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile(src_name)]);
+        sandbox.with_files(&[EmptyFile(src_name)]);
 
         let src = dirs.test().join(src_name);
 
         let actual = nu!(
             cwd: dirs.test(),
-            "rm '{}'",
-            src.display(),
+            format!(
+                "rm '{}'",
+                src.display(),
+            )
         );
 
         assert!(actual.err.is_empty());
         assert!(!src.exists());
 
         // test with variables
-        sandbox.with_files(vec![EmptyFile(src_name)]);
+        sandbox.with_files(&[EmptyFile(src_name)]);
         let actual = nu!(
             cwd: dirs.test(),
-            "let f = '{}'; rm $f",
-            src.display(),
+            format!(
+                "let f = '{}'; rm $f",
+                src.display(),
+            )
         );
 
         assert!(actual.err.is_empty());
@@ -527,7 +532,7 @@ fn rm_files_with_glob_metachars_nw(#[case] src_name: &str) {
 #[test]
 fn force_rm_suppress_error() {
     Playground::setup("force_rm_suppress_error", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("test_file.txt")]);
+        sandbox.with_files(&[EmptyFile("test_file.txt")]);
 
         // the second rm should suppress error.
         let actual = nu!(
@@ -537,4 +542,52 @@ fn force_rm_suppress_error() {
 
         assert!(actual.err.is_empty());
     });
+}
+
+#[test]
+fn rm_with_tilde() {
+    Playground::setup("rm_tilde", |dirs, sandbox| {
+        sandbox.within("~tilde").with_files(&[
+            EmptyFile("f1.txt"),
+            EmptyFile("f2.txt"),
+            EmptyFile("f3.txt"),
+        ]);
+
+        let actual = nu!(cwd: dirs.test(), "rm '~tilde/f1.txt'");
+        assert!(actual.err.is_empty());
+        assert!(!files_exist_at(&["f1.txt"], dirs.test().join("~tilde")));
+
+        // pass variable
+        let actual = nu!(cwd: dirs.test(), "let f = '~tilde/f2.txt'; rm $f");
+        assert!(actual.err.is_empty());
+        assert!(!files_exist_at(&["f2.txt"], dirs.test().join("~tilde")));
+
+        // remove directory
+        let actual = nu!(cwd: dirs.test(), "let f = '~tilde'; rm -r $f");
+        assert!(actual.err.is_empty());
+        assert!(!files_exist_at(&["~tilde"], dirs.test()));
+    })
+}
+
+#[test]
+#[cfg(windows)]
+fn rm_already_in_use() {
+    Playground::setup("rm_already_in_use", |dirs, sandbox| {
+        sandbox.with_files(&[EmptyFile("i_will_be_used.txt")]);
+
+        let file_path = dirs.root().join("rm_already_in_use/i_will_be_used.txt");
+        let _file = OpenOptions::new()
+            .read(true)
+            .write(false)
+            .share_mode(0) // deny all sharing
+            .open(file_path)
+            .unwrap();
+
+        let outcome = nu!(
+            cwd: dirs.root(),
+            "rm rm_already_in_use/i_will_be_used.txt"
+        );
+
+        assert!(outcome.err.contains("nu::shell::io::already_in_use"));
+    })
 }

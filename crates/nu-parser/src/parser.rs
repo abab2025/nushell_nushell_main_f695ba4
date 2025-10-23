@@ -1,48 +1,34 @@
+#![allow(clippy::byte_char_slices)]
+
 use crate::{
-    lex::{lex, lex_signature},
-    lite_parser::{lite_parse, LiteCommand, LiteElement, LitePipeline},
-    parse_mut,
-    parse_patterns::parse_pattern,
-    parse_shape_specs::{parse_shape_name, parse_type, ShapeDescriptorUse},
-    type_check::{self, math_result_type, type_compatible},
     Token, TokenContents,
+    lex::{LexState, is_assignment_operator, lex, lex_n_tokens, lex_signature},
+    lite_parser::{LiteCommand, LitePipeline, LiteRedirection, LiteRedirectionTarget, lite_parse},
+    parse_keywords::*,
+    parse_patterns::parse_pattern,
+    parse_shape_specs::{parse_completer, parse_shape_name, parse_type},
+    type_check::{self, check_range_types, math_result_type, type_compatible},
 };
-
-use nu_engine::DIR_VAR_PARSER_INFO;
-use nu_protocol::{
-    ast::{
-        Argument, Assignment, Bits, Block, Boolean, Call, CellPath, Comparison, Expr, Expression,
-        ExternalArgument, FullCellPath, ImportPattern, ImportPatternHead, ImportPatternMember,
-        MatchPattern, Math, Operator, PathMember, Pattern, Pipeline, PipelineElement,
-        RangeInclusion, RangeOperator, RecordItem,
-    },
-    engine::StateWorkingSet,
-    eval_const::eval_constant,
-    span, BlockId, DidYouMean, Flag, ParseError, PositionalArg, Signature, Span, Spanned,
-    SyntaxShape, Type, Unit, VarId, ENV_VARIABLE_ID, IN_VARIABLE_ID,
-};
-
-use crate::parse_keywords::{
-    find_dirs_var, is_unaliasable_parser_keyword, parse_alias, parse_const, parse_def,
-    parse_def_predecl, parse_export_in_block, parse_extern, parse_for, parse_hide, parse_keyword,
-    parse_let, parse_module, parse_overlay_hide, parse_overlay_new, parse_overlay_use,
-    parse_source, parse_use, parse_where, parse_where_expr, LIB_DIRS_VAR,
-};
-
 use itertools::Itertools;
 use log::trace;
-use std::collections::{HashMap, HashSet};
-use std::{num::ParseIntError, str};
+use nu_engine::DIR_VAR_PARSER_INFO;
+use nu_protocol::{
+    BlockId, DeclId, DidYouMean, ENV_VARIABLE_ID, FilesizeUnit, Flag, IN_VARIABLE_ID, ParseError,
+    PositionalArg, ShellError, Signature, Span, Spanned, SyntaxShape, Type, Value, VarId, ast::*,
+    casing::Casing, did_you_mean, engine::StateWorkingSet, eval_const::eval_constant,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    str,
+    sync::Arc,
+};
 
-#[cfg(feature = "plugin")]
-use crate::parse_keywords::parse_register;
-
-pub fn garbage(span: Span) -> Expression {
-    Expression::garbage(span)
+pub fn garbage(working_set: &mut StateWorkingSet, span: Span) -> Expression {
+    Expression::garbage(working_set, span)
 }
 
-pub fn garbage_pipeline(spans: &[Span]) -> Pipeline {
-    Pipeline::from_vec(vec![garbage(span(spans))])
+pub fn garbage_pipeline(working_set: &mut StateWorkingSet, spans: &[Span]) -> Pipeline {
+    Pipeline::from_vec(vec![garbage(working_set, Span::concat(spans))])
 }
 
 fn is_identifier_byte(b: u8) -> bool {
@@ -81,6 +67,11 @@ pub fn is_math_expression_like(working_set: &mut StateWorkingSet, span: Span) ->
 
     let b = bytes[0];
 
+    // check for raw string
+    if bytes.starts_with(b"r#") {
+        return true;
+    }
+
     if b == b'(' || b == b'{' || b == b'[' || b == b'$' || b == b'"' || b == b'\'' || b == b'-' {
         return true;
     }
@@ -114,19 +105,39 @@ pub fn is_math_expression_like(working_set: &mut StateWorkingSet, span: Span) ->
     working_set.parse_errors.truncate(starting_error_count);
 
     parse_binary(working_set, span);
+    // We need an additional negate match to check if the last error was unexpected
+    // or more specifically, if it was `ParseError::InvalidBinaryString`.
+    // If so, we suppress the error and stop parsing to the next (which is `parse_range()`).
     if working_set.parse_errors.len() == starting_error_count {
+        return true;
+    } else if !matches!(
+        working_set.parse_errors.last(),
+        Some(ParseError::Expected(_, _))
+    ) {
+        working_set.parse_errors.truncate(starting_error_count);
         return true;
     }
     working_set.parse_errors.truncate(starting_error_count);
 
-    parse_range(working_set, span);
-
-    if working_set.parse_errors.len() == starting_error_count {
-        return true;
-    }
+    let is_range = parse_range(working_set, span).is_some();
     working_set.parse_errors.truncate(starting_error_count);
+    is_range
+}
 
-    false
+fn is_env_variable_name(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+
+    let first = bytes[0];
+    if !first.is_ascii_alphabetic() && first != b'_' {
+        return false;
+    }
+
+    bytes
+        .iter()
+        .skip(1)
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn is_identifier(bytes: &[u8]) -> bool {
@@ -163,13 +174,31 @@ pub fn trim_quotes_str(s: &str) -> &str {
     }
 }
 
-pub fn check_call(working_set: &mut StateWorkingSet, command: Span, sig: &Signature, call: &Call) {
+/// Return type of `check_call`
+#[derive(Debug, PartialEq, Eq)]
+pub enum CallKind {
+    Help,
+    Valid,
+    Invalid,
+}
+
+pub(crate) fn check_call(
+    working_set: &mut StateWorkingSet,
+    command: Span,
+    sig: &Signature,
+    call: &Call,
+) -> CallKind {
     // Allow the call to pass if they pass in the help flag
     if call.named_iter().any(|(n, _, _)| n.item == "help") {
-        return;
+        return CallKind::Help;
     }
 
     if call.positional_len() < sig.required_positional.len() {
+        let end_offset = call
+            .positional_iter()
+            .last()
+            .map(|last| last.span.end)
+            .unwrap_or(command.end);
         // Comparing the types of all signature positional arguments against the parsed
         // expressions found in the call. If one type is not found then it could be assumed
         // that that positional argument is missing from the parsed call
@@ -182,38 +211,22 @@ pub fn check_call(working_set: &mut StateWorkingSet, command: Span, sig: &Signat
                 }
             });
             if !found {
-                if let Some(last) = call.positional_iter().last() {
-                    working_set.error(ParseError::MissingPositional(
-                        argument.name.clone(),
-                        Span::new(last.span.end, last.span.end),
-                        sig.call_signature(),
-                    ));
-                    return;
-                } else {
-                    working_set.error(ParseError::MissingPositional(
-                        argument.name.clone(),
-                        Span::new(command.end, command.end),
-                        sig.call_signature(),
-                    ));
-                    return;
-                }
+                working_set.error(ParseError::MissingPositional(
+                    argument.name.clone(),
+                    Span::new(end_offset, end_offset),
+                    sig.call_signature(),
+                ));
+                return CallKind::Invalid;
             }
         }
 
         let missing = &sig.required_positional[call.positional_len()];
-        if let Some(last) = call.positional_iter().last() {
-            working_set.error(ParseError::MissingPositional(
-                missing.name.clone(),
-                Span::new(last.span.end, last.span.end),
-                sig.call_signature(),
-            ))
-        } else {
-            working_set.error(ParseError::MissingPositional(
-                missing.name.clone(),
-                Span::new(command.end, command.end),
-                sig.call_signature(),
-            ))
-        }
+        working_set.error(ParseError::MissingPositional(
+            missing.name.clone(),
+            Span::new(end_offset, end_offset),
+            sig.call_signature(),
+        ));
+        return CallKind::Invalid;
     } else {
         for req_flag in sig.named.iter().filter(|x| x.required) {
             if call.named_iter().all(|(n, _, _)| n.item != req_flag.long) {
@@ -221,59 +234,260 @@ pub fn check_call(working_set: &mut StateWorkingSet, command: Span, sig: &Signat
                     req_flag.long.clone(),
                     command,
                 ));
+                return CallKind::Invalid;
             }
         }
     }
+    CallKind::Valid
 }
 
-pub fn check_name<'a>(working_set: &mut StateWorkingSet, spans: &'a [Span]) -> Option<&'a Span> {
-    let command_len = if !spans.is_empty() {
-        if working_set.get_span_contents(spans[0]) == b"export" {
-            2
-        } else {
-            1
-        }
-    } else {
-        return None;
-    };
+/// Parses an unknown argument for the given signature. This handles the parsing as appropriate to
+/// the rest type of the command.
+fn parse_unknown_arg(
+    working_set: &mut StateWorkingSet,
+    span: Span,
+    signature: &Signature,
+) -> Expression {
+    let shape = signature
+        .rest_positional
+        .as_ref()
+        .map(|arg| arg.shape.clone())
+        .unwrap_or(SyntaxShape::Any);
 
-    if spans.len() == 1 {
-        None
-    } else if spans.len() < command_len + 3 {
-        if working_set.get_span_contents(spans[command_len]) == b"=" {
-            let name =
-                String::from_utf8_lossy(working_set.get_span_contents(span(&spans[..command_len])));
-            working_set.error(ParseError::AssignmentMismatch(
-                format!("{name} missing name"),
-                "missing name".into(),
-                spans[command_len],
-            ));
-            Some(&spans[command_len])
-        } else {
-            None
+    parse_value(working_set, span, &shape)
+}
+
+/// Parses a string in the arg or head position of an external call.
+///
+/// If the string begins with `r#`, it is parsed as a raw string. If it doesn't contain any quotes
+/// or parentheses, it is parsed as a glob pattern so that tilde and glob expansion can be handled
+/// by `run-external`. Otherwise, we use a custom state machine to put together an interpolated
+/// string, where each balanced pair of quotes is parsed as a separate part of the string, and then
+/// concatenated together.
+///
+/// For example, `-foo="bar\nbaz"` becomes `$"-foo=bar\nbaz"`
+fn parse_external_string(working_set: &mut StateWorkingSet, span: Span) -> Expression {
+    let contents = working_set.get_span_contents(span);
+
+    if contents.starts_with(b"r#") {
+        parse_raw_string(working_set, span)
+    } else if contents
+        .iter()
+        .any(|b| matches!(b, b'"' | b'\'' | b'(' | b')' | b'`'))
+    {
+        enum State {
+            Bare {
+                from: usize,
+            },
+            BackTickQuote {
+                from: usize,
+            },
+            Quote {
+                from: usize,
+                quote_char: u8,
+                escaped: bool,
+            },
+            Parenthesized {
+                from: usize,
+                depth: usize,
+            },
         }
-    } else if working_set.get_span_contents(spans[command_len + 1]) != b"=" {
-        let name =
-            String::from_utf8_lossy(working_set.get_span_contents(span(&spans[..command_len])));
-        working_set.error(ParseError::AssignmentMismatch(
-            format!("{name} missing sign"),
-            "missing equal sign".into(),
-            spans[command_len + 1],
-        ));
-        Some(&spans[command_len + 1])
+        // Find the spans of parts of the string that can be parsed as their own strings for
+        // concatenation.
+        //
+        // By passing each of these parts to `parse_string()`, we can eliminate the quotes and also
+        // handle string interpolation.
+        let make_span = |from: usize, index: usize| Span {
+            start: span.start + from,
+            end: span.start + index,
+        };
+        let mut spans = vec![];
+        let mut state = State::Bare { from: 0 };
+        let mut index = 0;
+        while index < contents.len() {
+            let ch = contents[index];
+            match &mut state {
+                State::Bare { from } => match ch {
+                    b'"' | b'\'' => {
+                        // Push bare string
+                        if index != *from {
+                            spans.push(make_span(*from, index));
+                        }
+                        // then transition to other state
+                        state = State::Quote {
+                            from: index,
+                            quote_char: ch,
+                            escaped: false,
+                        };
+                    }
+                    b'$' => {
+                        if let Some(&quote_char @ (b'"' | b'\'')) = contents.get(index + 1) {
+                            // Start a dollar quote (interpolated string)
+                            if index != *from {
+                                spans.push(make_span(*from, index));
+                            }
+                            state = State::Quote {
+                                from: index,
+                                quote_char,
+                                escaped: false,
+                            };
+                            // Skip over two chars (the dollar sign and the quote)
+                            index += 2;
+                            continue;
+                        }
+                    }
+                    b'`' => {
+                        if index != *from {
+                            spans.push(make_span(*from, index))
+                        }
+                        state = State::BackTickQuote { from: index }
+                    }
+                    b'(' => {
+                        if index != *from {
+                            spans.push(make_span(*from, index))
+                        }
+                        state = State::Parenthesized {
+                            from: index,
+                            depth: 1,
+                        }
+                    }
+                    // Continue to consume
+                    _ => (),
+                },
+                State::Quote {
+                    from,
+                    quote_char,
+                    escaped,
+                } => match ch {
+                    ch if ch == *quote_char && !*escaped => {
+                        // quoted string ended, just make a new span for it.
+                        spans.push(make_span(*from, index + 1));
+                        // go back to Bare state.
+                        state = State::Bare { from: index + 1 };
+                    }
+                    b'\\' if !*escaped && *quote_char == b'"' => {
+                        // The next token is escaped so it doesn't count (only for double quote)
+                        *escaped = true;
+                    }
+                    _ => {
+                        *escaped = false;
+                    }
+                },
+                State::BackTickQuote { from } => {
+                    if ch == b'`' {
+                        spans.push(make_span(*from, index + 1));
+                        state = State::Bare { from: index + 1 };
+                    }
+                }
+                State::Parenthesized { from, depth } => {
+                    if ch == b')' {
+                        if *depth == 1 {
+                            spans.push(make_span(*from, index + 1));
+                            state = State::Bare { from: index + 1 };
+                        } else {
+                            *depth -= 1;
+                        }
+                    } else if ch == b'(' {
+                        *depth += 1;
+                    }
+                }
+            }
+            index += 1;
+        }
+
+        // Add the final span
+        match state {
+            State::Bare { from }
+            | State::Quote { from, .. }
+            | State::Parenthesized { from, .. }
+            | State::BackTickQuote { from, .. } => {
+                if from < contents.len() {
+                    spans.push(make_span(from, contents.len()));
+                }
+            }
+        }
+
+        // Log the spans that will be parsed
+        if log::log_enabled!(log::Level::Trace) {
+            let contents = spans
+                .iter()
+                .map(|span| String::from_utf8_lossy(working_set.get_span_contents(*span)))
+                .collect::<Vec<_>>();
+
+            trace!("parsing: external string, parts: {contents:?}")
+        }
+
+        // Check if the whole thing is quoted. If not, it should be a glob
+        let quoted =
+            (contents.len() >= 3 && contents.starts_with(b"$\"") && contents.ends_with(b"\""))
+                || is_quoted(contents);
+
+        // Parse each as its own string
+        let exprs: Vec<Expression> = spans
+            .into_iter()
+            .map(|span| parse_string(working_set, span))
+            .collect();
+
+        if exprs
+            .iter()
+            .all(|expr| matches!(expr.expr, Expr::String(..)))
+        {
+            // If the exprs are all strings anyway, just collapse into a single string.
+            let string = exprs
+                .into_iter()
+                .map(|expr| {
+                    let Expr::String(contents) = expr.expr else {
+                        unreachable!("already checked that this was a String")
+                    };
+                    contents
+                })
+                .collect::<String>();
+            if quoted {
+                Expression::new(working_set, Expr::String(string), span, Type::String)
+            } else {
+                Expression::new(
+                    working_set,
+                    Expr::GlobPattern(string, false),
+                    span,
+                    Type::Glob,
+                )
+            }
+        } else {
+            // Flatten any string interpolations contained with the exprs.
+            let exprs = exprs
+                .into_iter()
+                .flat_map(|expr| match expr.expr {
+                    Expr::StringInterpolation(subexprs) => subexprs,
+                    _ => vec![expr],
+                })
+                .collect();
+            // Make an interpolation out of the expressions. Use `GlobInterpolation` if it's a bare
+            // word, so that the unquoted state can get passed through to `run-external`.
+            if quoted {
+                Expression::new(
+                    working_set,
+                    Expr::StringInterpolation(exprs),
+                    span,
+                    Type::String,
+                )
+            } else {
+                Expression::new(
+                    working_set,
+                    Expr::GlobInterpolation(exprs, false),
+                    span,
+                    Type::Glob,
+                )
+            }
+        }
     } else {
-        None
+        parse_glob_pattern(working_set, span)
     }
 }
 
 fn parse_external_arg(working_set: &mut StateWorkingSet, span: Span) -> ExternalArgument {
     let contents = working_set.get_span_contents(span);
 
-    if contents.starts_with(b"$") || contents.starts_with(b"(") {
-        ExternalArgument::Regular(parse_dollar_expr(working_set, span))
-    } else if contents.starts_with(b"[") {
-        ExternalArgument::Regular(parse_list_expression(working_set, span, &SyntaxShape::Any))
-    } else if contents.len() > 3
+    if contents.len() > 3
         && contents.starts_with(b"...")
         && (contents[3] == b'$' || contents[3] == b'[' || contents[3] == b'(')
     {
@@ -283,34 +497,26 @@ fn parse_external_arg(working_set: &mut StateWorkingSet, span: Span) -> External
             &SyntaxShape::List(Box::new(SyntaxShape::Any)),
         ))
     } else {
-        // Eval stage trims the quotes, so we don't have to do the same thing when parsing.
-        let contents = if contents.starts_with(b"\"") {
-            let (contents, err) = unescape_string(contents, span);
-            if let Some(err) = err {
-                working_set.error(err)
-            }
-            String::from_utf8_lossy(&contents).to_string()
-        } else {
-            String::from_utf8_lossy(contents).to_string()
-        };
-
-        ExternalArgument::Regular(Expression {
-            expr: Expr::String(contents),
-            span,
-            ty: Type::String,
-            custom_completion: None,
-        })
+        ExternalArgument::Regular(parse_regular_external_arg(working_set, span))
     }
 }
 
-pub fn parse_external_call(
-    working_set: &mut StateWorkingSet,
-    spans: &[Span],
-    is_subexpression: bool,
-) -> Expression {
-    trace!("parse external");
+fn parse_regular_external_arg(working_set: &mut StateWorkingSet, span: Span) -> Expression {
+    let contents = working_set.get_span_contents(span);
 
-    let mut args = vec![];
+    if contents.starts_with(b"$") {
+        parse_dollar_expr(working_set, span)
+    } else if contents.starts_with(b"(") {
+        parse_paren_expr(working_set, span, &SyntaxShape::Any)
+    } else if contents.starts_with(b"[") {
+        parse_list_expression(working_set, span, &SyntaxShape::Any)
+    } else {
+        parse_external_string(working_set, span)
+    }
+}
+
+pub fn parse_external_call(working_set: &mut StateWorkingSet, spans: &[Span]) -> Expression {
+    trace!("parse external");
 
     let head_contents = working_set.get_span_contents(spans[0]);
 
@@ -324,33 +530,23 @@ pub fn parse_external_call(
 
     let head = if head_contents.starts_with(b"$") || head_contents.starts_with(b"(") {
         // the expression is inside external_call, so it's a subexpression
-        let arg = parse_expression(working_set, &[head_span], true);
+        let arg = parse_expression(working_set, &[head_span]);
         Box::new(arg)
     } else {
-        let (contents, err) = unescape_unquote_string(&head_contents, head_span);
-        if let Some(err) = err {
-            working_set.error(err)
-        }
-
-        Box::new(Expression {
-            expr: Expr::String(contents),
-            span: head_span,
-            ty: Type::String,
-            custom_completion: None,
-        })
+        Box::new(parse_external_string(working_set, head_span))
     };
 
-    for span in &spans[1..] {
-        let arg = parse_external_arg(working_set, *span);
-        args.push(arg);
-    }
+    let args = spans[1..]
+        .iter()
+        .map(|&span| parse_external_arg(working_set, span))
+        .collect();
 
-    Expression {
-        expr: Expr::ExternalCall(head, args, is_subexpression),
-        span: span(spans),
-        ty: Type::Any,
-        custom_completion: None,
-    }
+    Expression::new(
+        working_set,
+        Expr::ExternalCall(head, args),
+        Span::concat(spans),
+        Type::Any,
+    )
 }
 
 fn ensure_flag_arg_type(
@@ -371,7 +567,7 @@ fn ensure_flag_arg_type(
                 item: arg_name,
                 span: long_name_span,
             },
-            Expression::garbage(arg.span),
+            Expression::garbage(working_set, arg.span),
         )
     } else {
         (
@@ -428,6 +624,8 @@ fn parse_long_flag(
                             arg_shape.to_string(),
                             arg_span,
                         ));
+                        // NOTE: still need to cover this incomplete flag in the final expression
+                        // see https://github.com/nushell/nushell/issues/16375
                         (
                             Some(Spanned {
                                 item: long_name,
@@ -466,11 +664,14 @@ fn parse_long_flag(
                     }
                 }
             } else {
+                let suggestion = did_you_mean(sig.get_names(), &long_name)
+                    .map(|name| format!("Did you mean: `--{name}`?"))
+                    .unwrap_or("Use `--help` to see available flags".to_owned());
                 working_set.error(ParseError::UnknownFlag(
                     sig.name.clone(),
                     long_name.clone(),
                     arg_span,
-                    sig.clone().formatted_flags(),
+                    suggestion,
                 ));
                 (
                     Some(Spanned {
@@ -535,7 +736,7 @@ fn parse_short_flags(
                 && matches!(
                     sig.get_positional(positional_idx),
                     Some(PositionalArg {
-                        shape: SyntaxShape::Int | SyntaxShape::Number,
+                        shape: SyntaxShape::Int | SyntaxShape::Number | SyntaxShape::Float,
                         ..
                     })
                 )
@@ -550,7 +751,7 @@ fn parse_short_flags(
                     sig.name.clone(),
                     format!("-{}", String::from_utf8_lossy(contents)),
                     *first,
-                    sig.clone().formatted_flags(),
+                    "Use `--help` to see available flags".to_owned(),
                 ));
             }
 
@@ -577,9 +778,8 @@ fn first_kw_idx(
             ..
         }) = signature.get_positional(idx)
         {
-            #[allow(clippy::needless_range_loop)]
-            for span_idx in spans_idx..spans.len() {
-                let contents = working_set.get_span_contents(spans[span_idx]);
+            for (span_idx, &span) in spans.iter().enumerate().skip(spans_idx) {
+                let contents = working_set.get_span_contents(span);
 
                 if contents == kw {
                     return (Some(idx), span_idx);
@@ -609,23 +809,84 @@ fn calculate_end_span(
             // keywords, they get to set this by being present
 
             let positionals_between = kw_pos - positional_idx - 1;
-            if positionals_between > (kw_idx - spans_idx) {
+            if positionals_between >= (kw_idx - spans_idx) {
                 kw_idx
             } else {
                 kw_idx - positionals_between
             }
         } else {
             // Make space for the remaining require positionals, if we can
-            if signature.num_positionals_after(positional_idx) == 0 {
-                spans.len()
-            } else if positional_idx < signature.required_positional.len()
-                && spans.len() > (signature.required_positional.len() - positional_idx)
-            {
-                spans.len() - (signature.required_positional.len() - positional_idx - 1)
-            } else {
-                spans_idx + 1
-            }
+            // spans_idx < spans.len() is an invariant
+            let remaining_spans = spans.len() - (spans_idx + 1);
+            // positional_idx can be larger than required_positional.len() if we have optional args
+            let remaining_positional = signature
+                .required_positional
+                .len()
+                .saturating_sub(positional_idx + 1);
+            // Saturates to 0 when we have too few args
+            let extra_spans = remaining_spans.saturating_sub(remaining_positional);
+            spans_idx + 1 + extra_spans
         }
+    }
+}
+
+fn parse_oneof(
+    working_set: &mut StateWorkingSet,
+    spans: &[Span],
+    spans_idx: &mut usize,
+    possible_shapes: &Vec<SyntaxShape>,
+    multispan: bool,
+) -> Expression {
+    let starting_spans_idx = *spans_idx;
+    let mut best_guess = None;
+    let mut best_guess_errors = Vec::new();
+    let mut max_first_error_offset = 0;
+    let mut propagate_error = false;
+    for shape in possible_shapes {
+        let starting_error_count = working_set.parse_errors.len();
+        *spans_idx = starting_spans_idx;
+        let value = match multispan {
+            true => parse_multispan_value(working_set, spans, spans_idx, shape),
+            false => parse_value(working_set, spans[*spans_idx], shape),
+        };
+
+        let new_errors = working_set.parse_errors[starting_error_count..].to_vec();
+        // no new errors found means success
+        let Some(first_error_offset) = new_errors.iter().map(|e| e.span().start).min() else {
+            return value;
+        };
+
+        if first_error_offset > max_first_error_offset {
+            // while trying the possible shapes, ignore Expected type errors
+            // unless they're inside a block, closure, or expression
+            propagate_error = match working_set.parse_errors.last() {
+                Some(ParseError::Expected(_, error_span))
+                | Some(ParseError::ExpectedWithStringMsg(_, error_span)) => {
+                    matches!(
+                        shape,
+                        SyntaxShape::Block | SyntaxShape::Closure(_) | SyntaxShape::Expression
+                    ) && *error_span != spans[*spans_idx]
+                }
+                _ => true,
+            };
+            max_first_error_offset = first_error_offset;
+            best_guess = Some(value);
+            best_guess_errors = new_errors;
+        }
+        working_set.parse_errors.truncate(starting_error_count);
+    }
+
+    // if best_guess results in new errors further than current span, then accept it
+    // or propagate_error is marked as true for it
+    if max_first_error_offset > spans[starting_spans_idx].start || propagate_error {
+        working_set.parse_errors.extend(best_guess_errors);
+        best_guess.expect("best_guess should not be None here!")
+    } else {
+        working_set.error(ParseError::ExpectedWithStringMsg(
+            format!("one of a list of accepted shapes: {possible_shapes:?}"),
+            spans[starting_spans_idx],
+        ));
+        Expression::garbage(working_set, spans[starting_spans_idx])
     }
 }
 
@@ -635,6 +896,7 @@ pub fn parse_multispan_value(
     spans_idx: &mut usize,
     shape: &SyntaxShape,
 ) -> Expression {
+    trace!("parse multispan value");
     match shape {
         SyntaxShape::VarWithOptType => {
             trace!("parsing: var with opt type");
@@ -656,60 +918,16 @@ pub fn parse_multispan_value(
 
             arg
         }
-        SyntaxShape::OneOf(shapes) => {
-            // handle for `if` command.
-            //let block_then_exp = shapes.as_slice() == [SyntaxShape::Block, SyntaxShape::Expression];
-            for shape in shapes.iter() {
-                let starting_error_count = working_set.parse_errors.len();
-                let s = parse_multispan_value(working_set, spans, spans_idx, shape);
-
-                if starting_error_count == working_set.parse_errors.len() {
-                    return s;
-                } else if let Some(
-                    ParseError::Expected(..) | ParseError::ExpectedWithStringMsg(..),
-                ) = working_set.parse_errors.last()
-                {
-                    working_set.parse_errors.truncate(starting_error_count);
-                    continue;
-                }
-                // `if` is parsing block first and then expression.
-                // when we're writing something like `else if $a`, parsing as a
-                // block will result to error(because it's not a block)
-                //
-                // If parse as a expression also failed, user is more likely concerned
-                // about expression failure rather than "expect block failure"".
-
-                // FIXME FIXME FIXME
-                // if block_then_exp {
-                //     match &err {
-                //         Some(ParseError::Expected(expected, _)) => {
-                //             if expected.starts_with("block") {
-                //                 err = e
-                //             }
-                //         }
-                //         _ => err = err.or(e),
-                //     }
-                // } else {
-                //     err = err.or(e)
-                // }
-            }
-            let span = spans[*spans_idx];
-
-            if working_set.parse_errors.is_empty() {
-                working_set.error(ParseError::ExpectedWithStringMsg(
-                    format!("one of a list of accepted shapes: {shapes:?}"),
-                    span,
-                ));
-            }
-
-            Expression::garbage(span)
+        SyntaxShape::OneOf(possible_shapes) => {
+            parse_oneof(working_set, spans, spans_idx, possible_shapes, true)
         }
+
         SyntaxShape::Expression => {
             trace!("parsing: expression");
 
             // is it subexpression?
             // Not sure, but let's make it not, so the behavior is the same as previous version of nushell.
-            let arg = parse_expression(working_set, &spans[*spans_idx..], false);
+            let arg = parse_expression(working_set, &spans[*spans_idx..]);
             *spans_idx = spans.len() - 1;
 
             arg
@@ -750,27 +968,31 @@ pub fn parse_multispan_value(
                     String::from_utf8_lossy(keyword).into(),
                     Span::new(spans[*spans_idx - 1].end, spans[*spans_idx - 1].end),
                 ));
-                return Expression {
-                    expr: Expr::Keyword(
-                        keyword.clone(),
-                        spans[*spans_idx - 1],
-                        Box::new(Expression::garbage(arg_span)),
-                    ),
-                    span: arg_span,
-                    ty: Type::Any,
-                    custom_completion: None,
+                let keyword = Keyword {
+                    keyword: keyword.as_slice().into(),
+                    span: spans[*spans_idx - 1],
+                    expr: Expression::garbage(working_set, arg_span),
                 };
+                return Expression::new(
+                    working_set,
+                    Expr::Keyword(Box::new(keyword)),
+                    arg_span,
+                    Type::Any,
+                );
             }
-            let keyword_span = spans[*spans_idx - 1];
-            let expr = parse_multispan_value(working_set, spans, spans_idx, arg);
-            let ty = expr.ty.clone();
 
-            Expression {
-                expr: Expr::Keyword(keyword.clone(), keyword_span, Box::new(expr)),
-                span: arg_span,
-                ty,
-                custom_completion: None,
-            }
+            let keyword = Keyword {
+                keyword: keyword.as_slice().into(),
+                span: spans[*spans_idx - 1],
+                expr: parse_multispan_value(working_set, spans, spans_idx, arg),
+            };
+
+            Expression::new(
+                working_set,
+                Expr::Keyword(Box::new(keyword.clone())),
+                keyword.span.merge(keyword.expr.span),
+                keyword.expr.ty,
+            )
         }
         _ => {
             // All other cases are single-span values
@@ -784,46 +1006,36 @@ pub fn parse_multispan_value(
 pub struct ParsedInternalCall {
     pub call: Box<Call>,
     pub output: Type,
-}
-
-fn attach_parser_info_builtin(working_set: &StateWorkingSet, name: &str, call: &mut Call) {
-    match name {
-        "use" | "overlay use" | "source-env" | "nu-check" => {
-            if let Some(var_id) = find_dirs_var(working_set, LIB_DIRS_VAR) {
-                call.set_parser_info(
-                    DIR_VAR_PARSER_INFO.to_owned(),
-                    Expression {
-                        expr: Expr::Var(var_id),
-                        span: call.head,
-                        ty: Type::Any,
-                        custom_completion: None,
-                    },
-                );
-            }
-        }
-        _ => {}
-    }
+    pub call_kind: CallKind,
 }
 
 pub fn parse_internal_call(
     working_set: &mut StateWorkingSet,
     command_span: Span,
     spans: &[Span],
-    decl_id: usize,
+    decl_id: DeclId,
 ) -> ParsedInternalCall {
-    trace!("parsing: internal call (decl id: {})", decl_id);
+    trace!("parsing: internal call (decl id: {})", decl_id.get());
 
     let mut call = Call::new(command_span);
     call.decl_id = decl_id;
     call.head = command_span;
+    let _ = working_set.add_span(call.head);
 
     let decl = working_set.get_decl(decl_id);
-    let signature = decl.signature();
+    let signature = working_set.get_signature(decl);
     let output = signature.get_output_type();
 
-    if decl.is_builtin() {
-        attach_parser_info_builtin(working_set, decl.name(), &mut call);
-    }
+    let deprecation = decl.deprecation_info();
+
+    // storing the var ID for later due to borrowing issues
+    let lib_dirs_var_id = match decl.name() {
+        "use" | "overlay use" | "source-env" if decl.is_keyword() => {
+            find_dirs_var(working_set, LIB_DIRS_VAR)
+        }
+        "nu-check" if decl.is_builtin() => find_dirs_var(working_set, LIB_DIRS_VAR),
+        _ => None,
+    };
 
     // The index into the positional parameter in the definition
     let mut positional_idx = 0;
@@ -851,8 +1063,16 @@ pub fn parse_internal_call(
             return ParsedInternalCall {
                 call: Box::new(call),
                 output: Type::Any,
+                call_kind: CallKind::Invalid,
             };
         }
+    }
+
+    if let Some(var_id) = lib_dirs_var_id {
+        call.set_parser_info(
+            DIR_VAR_PARSER_INFO.to_owned(),
+            Expression::new(working_set, Expr::Var(var_id), call.head, Type::Any),
+        );
     }
 
     if signature.creates_scope {
@@ -874,7 +1094,7 @@ pub fn parse_internal_call(
                 && signature.allows_unknown_args
             {
                 working_set.parse_errors.truncate(starting_error_count);
-                let arg = parse_value(working_set, arg_span, &SyntaxShape::Any);
+                let arg = parse_unknown_arg(working_set, arg_span, &signature);
 
                 call.add_unknown(arg);
             } else {
@@ -907,6 +1127,7 @@ pub fn parse_internal_call(
                     desc: "".to_string(),
                     var_id: None,
                     default_value: None,
+                    completion: None,
                 })
             }
 
@@ -916,45 +1137,54 @@ pub fn parse_internal_call(
                 && signature.allows_unknown_args
             {
                 working_set.parse_errors.truncate(starting_error_count);
-                let arg = parse_value(working_set, arg_span, &SyntaxShape::Any);
+                let arg = parse_unknown_arg(working_set, arg_span, &signature);
 
                 call.add_unknown(arg);
             } else {
                 for flag in short_flags {
+                    let _ = working_set.add_span(spans[spans_idx]);
+
                     if let Some(arg_shape) = flag.arg {
                         if let Some(arg) = spans.get(spans_idx + 1) {
                             let arg = parse_value(working_set, *arg, &arg_shape);
+                            let (arg_name, val_expression) = ensure_flag_arg_type(
+                                working_set,
+                                flag.long.clone(),
+                                arg.clone(),
+                                &arg_shape,
+                                spans[spans_idx],
+                            );
 
                             if flag.long.is_empty() {
                                 if let Some(short) = flag.short {
                                     call.add_named((
-                                        Spanned {
-                                            item: String::new(),
-                                            span: spans[spans_idx],
-                                        },
+                                        arg_name,
                                         Some(Spanned {
                                             item: short.to_string(),
                                             span: spans[spans_idx],
                                         }),
-                                        Some(arg),
+                                        Some(val_expression),
                                     ));
                                 }
                             } else {
-                                call.add_named((
-                                    Spanned {
-                                        item: flag.long.clone(),
-                                        span: spans[spans_idx],
-                                    },
-                                    None,
-                                    Some(arg),
-                                ));
+                                call.add_named((arg_name, None, Some(val_expression)));
                             }
                             spans_idx += 1;
                         } else {
                             working_set.error(ParseError::MissingFlagParam(
                                 arg_shape.to_string(),
                                 arg_span,
-                            ))
+                            ));
+                            // NOTE: still need to cover this incomplete flag in the final expression
+                            // see https://github.com/nushell/nushell/issues/16375
+                            call.add_named((
+                                Spanned {
+                                    item: String::new(),
+                                    span: spans[spans_idx],
+                                },
+                                None,
+                                None,
+                            ));
                         }
                     } else if flag.long.is_empty() {
                         if let Some(short) = flag.short {
@@ -999,16 +1229,20 @@ pub fn parse_internal_call(
                         signature.call_signature(),
                         arg_span,
                     ));
-                    call.add_positional(Expression::garbage(arg_span));
+                    call.add_positional(Expression::garbage(working_set, arg_span));
                 } else if positional_idx < signature.required_positional.len() {
                     working_set.error(ParseError::MissingPositional(
                         signature.required_positional[positional_idx].name.clone(),
                         Span::new(spans[spans_idx].start, spans[spans_idx].start),
                         signature.call_signature(),
                     ));
-                    call.add_positional(Expression::garbage(arg_span));
+                    call.add_positional(Expression::garbage(working_set, arg_span));
                 } else {
                     let rest_shape = match &signature.rest_positional {
+                        Some(arg) if matches!(arg.shape, SyntaxShape::ExternalArgument) => {
+                            // External args aren't parsed inside lists in spread position.
+                            SyntaxShape::Any
+                        }
                         Some(arg) => arg.shape.clone(),
                         None => SyntaxShape::Any,
                     };
@@ -1034,11 +1268,24 @@ pub fn parse_internal_call(
         if let Some(positional) = signature.get_positional(positional_idx) {
             let end = calculate_end_span(working_set, &signature, spans, spans_idx, positional_idx);
 
-            let end = if spans.len() > spans_idx && end == spans_idx {
-                end + 1
-            } else {
-                end
-            };
+            // Missing arguments before next keyword
+            if end == spans_idx {
+                let prev_span = if spans_idx == 0 {
+                    command_span
+                } else {
+                    spans[spans_idx - 1]
+                };
+                let whitespace_span = Span::new(prev_span.end, spans[spans_idx].start);
+                working_set.error(ParseError::MissingPositional(
+                    positional.name.clone(),
+                    whitespace_span,
+                    signature.call_signature(),
+                ));
+                call.add_positional(Expression::garbage(working_set, whitespace_span));
+                positional_idx += 1;
+                continue;
+            }
+            debug_assert!(end <= spans.len());
 
             if spans[..end].is_empty() || spans_idx == end {
                 working_set.error(ParseError::MissingPositional(
@@ -1050,6 +1297,8 @@ pub fn parse_internal_call(
                 continue;
             }
 
+            let compile_error_count = working_set.compile_errors.len();
+
             let arg = parse_multispan_value(
                 working_set,
                 &spans[..end],
@@ -1057,24 +1306,39 @@ pub fn parse_internal_call(
                 &positional.shape,
             );
 
+            // HACK: try-catch's signature defines the catch block as a Closure, even though it's
+            // used like a Block. Because closures are compiled eagerly, this ends up making the
+            // following code technically invalid:
+            // ```nu
+            // loop { try { } catch {|e| break } }
+            // ```
+            // Thus, we discard the compilation error here
+            if let SyntaxShape::Keyword(ref keyword, ..) = positional.shape
+                && keyword == b"catch"
+                && let [nu_protocol::CompileError::NotInALoop { .. }] =
+                    &working_set.compile_errors[compile_error_count..]
+            {
+                working_set.compile_errors.truncate(compile_error_count);
+            }
+
             let arg = if !type_compatible(&positional.shape.to_type(), &arg.ty) {
                 working_set.error(ParseError::TypeMismatch(
                     positional.shape.to_type(),
                     arg.ty,
                     arg.span,
                 ));
-                Expression::garbage(arg.span)
+                Expression::garbage(working_set, arg.span)
             } else {
                 arg
             };
             call.add_positional(arg);
             positional_idx += 1;
         } else if signature.allows_unknown_args {
-            let arg = parse_value(working_set, arg_span, &SyntaxShape::Any);
+            let arg = parse_unknown_arg(working_set, arg_span, &signature);
 
             call.add_unknown(arg);
         } else {
-            call.add_positional(Expression::garbage(arg_span));
+            call.add_positional(Expression::garbage(working_set, arg_span));
             working_set.error(ParseError::ExtraPositional(
                 signature.call_signature(),
                 arg_span,
@@ -1084,7 +1348,20 @@ pub fn parse_internal_call(
         spans_idx += 1;
     }
 
-    check_call(working_set, command_span, &signature, &call);
+    // TODO: Inline `check_call`,
+    // move missing positional checking into the while loop above with two pointers.
+    // Maybe more `CallKind::Invalid` if errors found during argument parsing.
+    let call_kind = check_call(working_set, command_span, &signature, &call);
+
+    deprecation
+        .into_iter()
+        .filter_map(|entry| entry.parse_warning(&signature.name, &call))
+        .for_each(|warning| {
+            // FIXME: if two flags are deprecated and both are used in one command,
+            // the second flag's deprecation won't show until the first flag is removed
+            // (but it won't be flagged as reported until it is actually reported)
+            working_set.warning(warning);
+        });
 
     if signature.creates_scope {
         working_set.exit_scope();
@@ -1093,29 +1370,142 @@ pub fn parse_internal_call(
     ParsedInternalCall {
         call: Box::new(call),
         output,
+        call_kind,
     }
 }
 
-pub fn parse_call(
-    working_set: &mut StateWorkingSet,
-    spans: &[Span],
-    head: Span,
-    is_subexpression: bool,
-) -> Expression {
+pub fn parse_call(working_set: &mut StateWorkingSet, spans: &[Span], head: Span) -> Expression {
     trace!("parsing: call");
 
     if spans.is_empty() {
         working_set.error(ParseError::UnknownState(
             "Encountered command with zero spans".into(),
-            span(spans),
+            Span::concat(spans),
         ));
-        return garbage(head);
+        return garbage(working_set, head);
     }
 
+    let (cmd_start, pos, _name, maybe_decl_id) = find_longest_decl(working_set, spans);
+
+    if let Some(decl_id) = maybe_decl_id {
+        // Before the internal parsing we check if there is no let or alias declarations
+        // that are missing their name, e.g.: let = 1 or alias = 2
+        if spans.len() > 1 {
+            let test_equal = working_set.get_span_contents(spans[1]);
+
+            if test_equal == [b'='] {
+                trace!("incomplete statement");
+
+                working_set.error(ParseError::UnknownState(
+                    "Incomplete statement".into(),
+                    Span::concat(spans),
+                ));
+                return garbage(working_set, Span::concat(spans));
+            }
+        }
+
+        let decl = working_set.get_decl(decl_id);
+
+        let parsed_call = if let Some(alias) = decl.as_alias() {
+            if let Expression {
+                expr: Expr::ExternalCall(head, args),
+                span: _,
+                span_id: _,
+                ty,
+            } = &alias.clone().wrapped_call
+            {
+                trace!("parsing: alias of external call");
+
+                let mut head = head.clone();
+                head.span = Span::concat(&spans[cmd_start..pos]); // replacing the spans preserves syntax highlighting
+
+                let mut final_args = args.clone().into_vec();
+                for arg_span in &spans[pos..] {
+                    let arg = parse_external_arg(working_set, *arg_span);
+                    final_args.push(arg);
+                }
+
+                let expression = Expression::new(
+                    working_set,
+                    Expr::ExternalCall(head, final_args.into()),
+                    Span::concat(spans),
+                    ty.clone(),
+                );
+
+                return expression;
+            } else {
+                trace!("parsing: alias of internal call");
+                parse_internal_call(
+                    working_set,
+                    Span::concat(&spans[cmd_start..pos]),
+                    &spans[pos..],
+                    decl_id,
+                )
+            }
+        } else {
+            trace!("parsing: internal call");
+            parse_internal_call(
+                working_set,
+                Span::concat(&spans[cmd_start..pos]),
+                &spans[pos..],
+                decl_id,
+            )
+        };
+
+        Expression::new(
+            working_set,
+            Expr::Call(parsed_call.call),
+            Span::concat(spans),
+            parsed_call.output,
+        )
+    } else {
+        // We might be parsing left-unbounded range ("..10")
+        let bytes = working_set.get_span_contents(spans[0]);
+        trace!("parsing: range {bytes:?}");
+        if let (Some(b'.'), Some(b'.')) = (bytes.first(), bytes.get(1)) {
+            trace!("-- found leading range indicator");
+            let starting_error_count = working_set.parse_errors.len();
+
+            if let Some(range_expr) = parse_range(working_set, spans[0]) {
+                trace!("-- successfully parsed range");
+                return range_expr;
+            }
+            working_set.parse_errors.truncate(starting_error_count);
+        }
+        trace!("parsing: external call");
+
+        // Otherwise, try external command
+        parse_external_call(working_set, spans)
+    }
+}
+
+pub fn find_longest_decl(
+    working_set: &mut StateWorkingSet<'_>,
+    spans: &[Span],
+) -> (
+    usize,
+    usize,
+    Vec<u8>,
+    Option<nu_protocol::Id<nu_protocol::marker::Decl>>,
+) {
+    find_longest_decl_with_prefix(working_set, spans, b"")
+}
+
+pub fn find_longest_decl_with_prefix(
+    working_set: &mut StateWorkingSet<'_>,
+    spans: &[Span],
+    prefix: &[u8],
+) -> (
+    usize,
+    usize,
+    Vec<u8>,
+    Option<nu_protocol::Id<nu_protocol::marker::Decl>>,
+) {
     let mut pos = 0;
     let cmd_start = pos;
     let mut name_spans = vec![];
     let mut name = vec![];
+    name.extend(prefix);
 
     for word_span in spans[cmd_start..].iter() {
         // Find the longest group of words that could form a command
@@ -1145,7 +1535,9 @@ pub fn parse_call(
         name_spans.pop();
         pos -= 1;
 
-        let mut name = vec![];
+        // TODO: Refactor to avoid recreating name with an inner loop.
+        name.clear();
+        name.extend(prefix);
         for name_span in &name_spans {
             let name_part = working_set.get_span_contents(*name_span);
             if name.is_empty() {
@@ -1157,98 +1549,100 @@ pub fn parse_call(
         }
         maybe_decl_id = working_set.find_decl(&name);
     }
+    (cmd_start, pos, name, maybe_decl_id)
+}
 
-    if let Some(decl_id) = maybe_decl_id {
-        // Before the internal parsing we check if there is no let or alias declarations
-        // that are missing their name, e.g.: let = 1 or alias = 2
-        if spans.len() > 1 {
-            let test_equal = working_set.get_span_contents(spans[1]);
+pub fn parse_attribute(
+    working_set: &mut StateWorkingSet,
+    lite_command: &LiteCommand,
+) -> (Attribute, Option<String>) {
+    let _ = lite_command
+        .parts
+        .first()
+        .filter(|s| working_set.get_span_contents(**s).starts_with(b"@"))
+        .expect("Attributes always start with an `@`");
 
-            if test_equal == [b'='] {
-                trace!("incomplete statement");
+    assert!(
+        lite_command.attribute_idx.is_empty(),
+        "attributes can't have attributes"
+    );
 
-                working_set.error(ParseError::UnknownState(
-                    "Incomplete statement".into(),
-                    span(spans),
-                ));
-                return garbage(span(spans));
-            }
-        }
-
-        // TODO: Try to remove the clone
-        let decl = working_set.get_decl(decl_id);
-
-        let parsed_call = if let Some(alias) = decl.as_alias() {
-            if let Expression {
-                expr: Expr::ExternalCall(head, args, is_subexpression),
-                span: _,
-                ty,
-                custom_completion,
-            } = &alias.clone().wrapped_call
-            {
-                trace!("parsing: alias of external call");
-
-                let mut final_args = args.clone();
-
-                for arg_span in spans.iter().skip(1) {
-                    let arg = parse_external_arg(working_set, *arg_span);
-                    final_args.push(arg);
-                }
-
-                let mut head = head.clone();
-                head.span = spans[0]; // replacing the spans preserves syntax highlighting
-
-                return Expression {
-                    expr: Expr::ExternalCall(head, final_args, *is_subexpression),
-                    span: span(spans),
-                    ty: ty.clone(),
-                    custom_completion: *custom_completion,
-                };
-            } else {
-                trace!("parsing: alias of internal call");
-                parse_internal_call(
-                    working_set,
-                    span(&spans[cmd_start..pos]),
-                    &spans[pos..],
-                    decl_id,
-                )
-            }
-        } else {
-            trace!("parsing: internal call");
-            parse_internal_call(
-                working_set,
-                span(&spans[cmd_start..pos]),
-                &spans[pos..],
-                decl_id,
-            )
-        };
-
-        Expression {
-            expr: Expr::Call(parsed_call.call),
-            span: span(spans),
-            ty: parsed_call.output,
-            custom_completion: None,
-        }
-    } else {
-        // We might be parsing left-unbounded range ("..10")
-        let bytes = working_set.get_span_contents(spans[0]);
-        trace!("parsing: range {:?} ", bytes);
-        if let (Some(b'.'), Some(b'.')) = (bytes.first(), bytes.get(1)) {
-            trace!("-- found leading range indicator");
-            let starting_error_count = working_set.parse_errors.len();
-
-            let range_expr = parse_range(working_set, spans[0]);
-            if working_set.parse_errors.len() == starting_error_count {
-                trace!("-- successfully parsed range");
-                return range_expr;
-            }
-            working_set.parse_errors.truncate(starting_error_count);
-        }
-        trace!("parsing: external call");
-
-        // Otherwise, try external command
-        parse_external_call(working_set, spans, is_subexpression)
+    let mut spans = lite_command.parts.clone();
+    if let Some(first) = spans.first_mut() {
+        first.start += 1;
     }
+    let spans = spans.as_slice();
+    let attr_span = Span::concat(spans);
+
+    let (cmd_start, cmd_end, mut name, decl_id) =
+        find_longest_decl_with_prefix(working_set, spans, b"attr");
+
+    debug_assert!(name.starts_with(b"attr "));
+    let _ = name.drain(..(b"attr ".len()));
+
+    let name_span = Span::concat(&spans[cmd_start..cmd_end]);
+
+    let Ok(name) = String::from_utf8(name) else {
+        working_set.error(ParseError::NonUtf8(name_span));
+        return (
+            Attribute {
+                expr: garbage(working_set, attr_span),
+            },
+            None,
+        );
+    };
+
+    let Some(decl_id) = decl_id else {
+        working_set.error(ParseError::UnknownCommand(name_span));
+        return (
+            Attribute {
+                expr: garbage(working_set, attr_span),
+            },
+            None,
+        );
+    };
+
+    let decl = working_set.get_decl(decl_id);
+
+    let parsed_call = match decl.as_alias() {
+        // TODO: Once `const def` is available, we should either disallow aliases as attributes OR
+        // allow them but rather than using the aliases' name, use the name of the aliased command
+        Some(alias) => match &alias.clone().wrapped_call {
+            Expression {
+                expr: Expr::ExternalCall(..),
+                ..
+            } => {
+                let shell_error = ShellError::NotAConstCommand { span: name_span };
+                working_set.error(shell_error.wrap(working_set, attr_span));
+                return (
+                    Attribute {
+                        expr: garbage(working_set, Span::concat(spans)),
+                    },
+                    None,
+                );
+            }
+            _ => {
+                trace!("parsing: alias of internal call");
+                parse_internal_call(working_set, name_span, &spans[cmd_end..], decl_id)
+            }
+        },
+        None => {
+            trace!("parsing: internal call");
+            parse_internal_call(working_set, name_span, &spans[cmd_end..], decl_id)
+        }
+    };
+
+    (
+        Attribute {
+            expr: Expression::new(
+                working_set,
+                Expr::Call(parsed_call.call),
+                Span::concat(spans),
+                parsed_call.output,
+            ),
+        },
+        Some(name),
+    )
 }
 
 pub fn parse_binary(working_set: &mut StateWorkingSet, span: Span) -> Expression {
@@ -1262,7 +1656,7 @@ pub fn parse_binary(working_set: &mut StateWorkingSet, span: Span) -> Expression
         parse_binary_with_base(working_set, span, 2, 8, b"0b[", b"]")
     } else {
         working_set.error(ParseError::Expected("binary", span));
-        garbage(span)
+        garbage(working_set, span)
     }
 }
 
@@ -1276,90 +1670,85 @@ fn parse_binary_with_base(
 ) -> Expression {
     let token = working_set.get_span_contents(span);
 
-    if let Some(token) = token.strip_prefix(prefix) {
-        if let Some(token) = token.strip_suffix(suffix) {
-            let (lexed, err) = lex(
-                token,
-                span.start + prefix.len(),
-                &[b',', b'\r', b'\n'],
-                &[],
-                true,
-            );
-            if let Some(err) = err {
-                working_set.error(err);
-            }
+    if let Some(token) = token.strip_prefix(prefix)
+        && let Some(token) = token.strip_suffix(suffix)
+    {
+        let (lexed, err) = lex(
+            token,
+            span.start + prefix.len(),
+            &[b',', b'\r', b'\n'],
+            &[],
+            true,
+        );
+        if let Some(err) = err {
+            working_set.error(err);
+        }
 
-            let mut binary_value = vec![];
-            for token in lexed {
-                match token.contents {
-                    TokenContents::Item => {
-                        let contents = working_set.get_span_contents(token.span);
+        let mut binary_value = vec![];
+        for token in lexed {
+            match token.contents {
+                TokenContents::Item => {
+                    let contents = working_set.get_span_contents(token.span);
 
-                        binary_value.extend_from_slice(contents);
-                    }
-                    TokenContents::Pipe
-                    | TokenContents::PipePipe
-                    | TokenContents::ErrGreaterPipe
-                    | TokenContents::OutGreaterThan
-                    | TokenContents::OutErrGreaterPipe
-                    | TokenContents::OutGreaterGreaterThan
-                    | TokenContents::ErrGreaterThan
-                    | TokenContents::ErrGreaterGreaterThan
-                    | TokenContents::OutErrGreaterThan
-                    | TokenContents::OutErrGreaterGreaterThan => {
-                        working_set.error(ParseError::Expected("binary", span));
-                        return garbage(span);
-                    }
-                    TokenContents::Comment | TokenContents::Semicolon | TokenContents::Eol => {}
+                    binary_value.extend_from_slice(contents);
                 }
-            }
-
-            let required_padding = (min_digits_per_byte - binary_value.len() % min_digits_per_byte)
-                % min_digits_per_byte;
-
-            if required_padding != 0 {
-                binary_value = {
-                    let mut tail = binary_value;
-                    let mut binary_value: Vec<u8> = vec![b'0'; required_padding];
-                    binary_value.append(&mut tail);
-                    binary_value
-                };
-            }
-
-            let str = String::from_utf8_lossy(&binary_value).to_string();
-
-            match decode_with_base(&str, base, min_digits_per_byte) {
-                Ok(v) => {
-                    return Expression {
-                        expr: Expr::Binary(v),
-                        span,
-                        ty: Type::Binary,
-                        custom_completion: None,
-                    }
+                TokenContents::Pipe
+                | TokenContents::PipePipe
+                | TokenContents::ErrGreaterPipe
+                | TokenContents::OutGreaterThan
+                | TokenContents::OutErrGreaterPipe
+                | TokenContents::OutGreaterGreaterThan
+                | TokenContents::ErrGreaterThan
+                | TokenContents::ErrGreaterGreaterThan
+                | TokenContents::OutErrGreaterThan
+                | TokenContents::OutErrGreaterGreaterThan
+                | TokenContents::AssignmentOperator => {
+                    working_set.error(ParseError::Expected("binary", span));
+                    return garbage(working_set, span);
                 }
-                Err(x) => {
-                    working_set.error(ParseError::IncorrectValue(
-                        "not a binary value".into(),
-                        span,
-                        x.to_string(),
-                    ));
-                    return garbage(span);
-                }
+                TokenContents::Comment | TokenContents::Semicolon | TokenContents::Eol => {}
+            }
+        }
+
+        let required_padding =
+            (min_digits_per_byte - binary_value.len() % min_digits_per_byte) % min_digits_per_byte;
+
+        if required_padding != 0 {
+            binary_value = {
+                let mut tail = binary_value;
+                let mut binary_value: Vec<u8> = vec![b'0'; required_padding];
+                binary_value.append(&mut tail);
+                binary_value
+            };
+        }
+
+        let str = String::from_utf8_lossy(&binary_value).to_string();
+
+        match decode_with_base(&str, base, min_digits_per_byte) {
+            Ok(v) => return Expression::new(working_set, Expr::Binary(v), span, Type::Binary),
+            Err(help) => {
+                working_set.error(ParseError::InvalidBinaryString(span, help.to_string()));
+                return garbage(working_set, span);
             }
         }
     }
 
     working_set.error(ParseError::Expected("binary", span));
-    garbage(span)
+    garbage(working_set, span)
 }
 
-fn decode_with_base(s: &str, base: u32, digits_per_byte: usize) -> Result<Vec<u8>, ParseIntError> {
+fn decode_with_base(s: &str, base: u32, digits_per_byte: usize) -> Result<Vec<u8>, &str> {
     s.chars()
         .chunks(digits_per_byte)
         .into_iter()
         .map(|chunk| {
             let str: String = chunk.collect();
-            u8::from_str_radix(&str, base)
+            u8::from_str_radix(&str, base).map_err(|_| match base {
+                2 => "binary strings may contain only 0 or 1.",
+                8 => "octal strings must have a length that is a multiple of three and contain values between 0o000 and 0o377.",
+                16 => "hexadecimal strings may contain only the characters 0–9 and A–F.",
+                _ => "internal error: radix other than 2, 8, or 16 is not allowed."
+            })
         })
         .collect()
 }
@@ -1380,21 +1769,18 @@ pub fn parse_int(working_set: &mut StateWorkingSet, span: Span) -> Expression {
         span: Span,
         radix: u32,
     ) -> Expression {
-        if let Ok(num) = i64::from_str_radix(token, radix) {
-            Expression {
-                expr: Expr::Int(num),
-                span,
-                ty: Type::Int,
-                custom_completion: None,
-            }
+        // Parse as a u64, then cast to i64, otherwise, for numbers like "0xffffffffffffffef",
+        // you'll get `Error parsing hex string: number too large to fit in target type`.
+        if let Ok(num) = u64::from_str_radix(token, radix).map(|val| val as i64) {
+            Expression::new(working_set, Expr::Int(num), span, Type::Int)
         } else {
             working_set.error(ParseError::InvalidLiteral(
-                format!("invalid digits for radix {}", radix),
+                format!("invalid digits for radix {radix}"),
                 "int".into(),
                 span,
             ));
 
-            garbage(span)
+            garbage(working_set, span)
         }
     }
 
@@ -1402,7 +1788,7 @@ pub fn parse_int(working_set: &mut StateWorkingSet, span: Span) -> Expression {
 
     if token.is_empty() {
         working_set.error(ParseError::Expected("int", span));
-        return garbage(span);
+        return garbage(working_set, span);
     }
 
     if let Some(num) = token.strip_prefix("0b") {
@@ -1412,15 +1798,10 @@ pub fn parse_int(working_set: &mut StateWorkingSet, span: Span) -> Expression {
     } else if let Some(num) = token.strip_prefix("0x") {
         extract_int(working_set, num, span, 16)
     } else if let Ok(num) = token.parse::<i64>() {
-        Expression {
-            expr: Expr::Int(num),
-            span,
-            ty: Type::Int,
-            custom_completion: None,
-        }
+        Expression::new(working_set, Expr::Int(num), span, Type::Int)
     } else {
         working_set.error(ParseError::Expected("int", span));
-        garbage(span)
+        garbage(working_set, span)
     }
 }
 
@@ -1429,16 +1810,11 @@ pub fn parse_float(working_set: &mut StateWorkingSet, span: Span) -> Expression 
     let token = strip_underscores(token);
 
     if let Ok(x) = token.parse::<f64>() {
-        Expression {
-            expr: Expr::Float(x),
-            span,
-            ty: Type::Float,
-            custom_completion: None,
-        }
+        Expression::new(working_set, Expr::Float(x), span, Type::Float)
     } else {
         working_set.error(ParseError::Expected("float", span));
 
-        garbage(span)
+        garbage(working_set, span)
     }
 }
 
@@ -1464,11 +1840,12 @@ pub fn parse_number(working_set: &mut StateWorkingSet, span: Span) -> Expression
     working_set.parse_errors.truncate(starting_error_count);
 
     working_set.error(ParseError::Expected("number", span));
-    garbage(span)
+    garbage(working_set, span)
 }
 
-pub fn parse_range(working_set: &mut StateWorkingSet, span: Span) -> Expression {
+pub fn parse_range(working_set: &mut StateWorkingSet, span: Span) -> Option<Expression> {
     trace!("parsing: range");
+    let starting_error_count = working_set.parse_errors.len();
 
     // Range follows the following syntax: [<from>][<next_operator><next>]<range_operator>[<to>]
     //   where <next_operator> is ".."
@@ -1483,12 +1860,20 @@ pub fn parse_range(working_set: &mut StateWorkingSet, span: Span) -> Expression 
         s
     } else {
         working_set.error(ParseError::NonUtf8(span));
-        return garbage(span);
+        return None;
     };
+
+    if token.starts_with("...") {
+        working_set.error(ParseError::Expected(
+            "range operator ('..'), got spread ('...')",
+            span,
+        ));
+        return None;
+    }
 
     if !token.contains("..") {
         working_set.error(ParseError::Expected("at least one range bound set", span));
-        return garbage(span);
+        return None;
     }
 
     // First, figure out what exact operators are used and determine their positions
@@ -1502,7 +1887,7 @@ pub fn parse_range(working_set: &mut StateWorkingSet, span: Span) -> Expression 
                 "one range operator ('..' or '..<') and optionally one next operator ('..')",
                 span,
             ));
-            return garbage(span);
+            return None;
         }
     };
     // Avoid calling sub-parsers on unmatched parens, to prevent quadratic time on things like ((((1..2))))
@@ -1512,12 +1897,12 @@ pub fn parse_range(working_set: &mut StateWorkingSet, span: Span) -> Expression 
             &contents[..dotdot_pos[0]],
             span.start,
             &[],
-            &[b'.', b'?'],
+            &[b'.', b'?', b'!'],
             true,
         );
         if let Some(_err) = err {
             working_set.error(ParseError::Expected("Valid expression before ..", span));
-            return garbage(span);
+            return None;
         }
     }
 
@@ -1534,10 +1919,15 @@ pub fn parse_range(working_set: &mut StateWorkingSet, span: Span) -> Expression 
                 "inclusive operator preceding second range bound",
                 span,
             ));
-            return garbage(span);
+            return None;
         }
     } else {
-        let op_str = if token.contains("..=") { "..=" } else { ".." };
+        let op_str = if token[range_op_pos..].starts_with("..=") {
+            "..="
+        } else {
+            ".."
+        };
+
         let op_span = Span::new(
             span.start + range_op_pos,
             span.start + range_op_pos + op_str.len(),
@@ -1553,29 +1943,21 @@ pub fn parse_range(working_set: &mut StateWorkingSet, span: Span) -> Expression 
         None
     } else {
         let from_span = Span::new(span.start, span.start + dotdot_pos[0]);
-        Some(Box::new(parse_value(
-            working_set,
-            from_span,
-            &SyntaxShape::Number,
-        )))
+        Some(parse_value(working_set, from_span, &SyntaxShape::Number))
     };
 
     let to = if token.ends_with(range_op_str) {
         None
     } else {
         let to_span = Span::new(range_op_span.end, span.end);
-        Some(Box::new(parse_value(
-            working_set,
-            to_span,
-            &SyntaxShape::Number,
-        )))
+        Some(parse_value(working_set, to_span, &SyntaxShape::Number))
     };
 
-    trace!("-- from: {:?} to: {:?}", from, to);
+    trace!("-- from: {from:?} to: {to:?}");
 
     if let (None, None) = (&from, &to) {
         working_set.error(ParseError::Expected("at least one range bound set", span));
-        return garbage(span);
+        return None;
     }
 
     let (next, next_op_span) = if let Some(pos) = next_op_pos {
@@ -1583,29 +1965,38 @@ pub fn parse_range(working_set: &mut StateWorkingSet, span: Span) -> Expression 
         let next_span = Span::new(next_op_span.end, range_op_span.start);
 
         (
-            Some(Box::new(parse_value(
-                working_set,
-                next_span,
-                &SyntaxShape::Number,
-            ))),
+            Some(parse_value(working_set, next_span, &SyntaxShape::Number)),
             next_op_span,
         )
     } else {
         (None, span)
     };
 
-    let range_op = RangeOperator {
+    if working_set.parse_errors.len() != starting_error_count {
+        return None;
+    }
+
+    let operator = RangeOperator {
         inclusion,
         span: range_op_span,
         next_op_span,
     };
 
-    Expression {
-        expr: Expr::Range(from, next, to, range_op),
+    let mut range = Range {
+        from,
+        next,
+        to,
+        operator,
+    };
+
+    check_range_types(working_set, &mut range);
+
+    Some(Expression::new(
+        working_set,
+        Expr::Range(Box::new(range)),
         span,
-        ty: Type::Range,
-        custom_completion: None,
-    }
+        Type::Range,
+    ))
 }
 
 pub(crate) fn parse_dollar_expr(working_set: &mut StateWorkingSet, span: Span) -> Expression {
@@ -1619,13 +2010,67 @@ pub(crate) fn parse_dollar_expr(working_set: &mut StateWorkingSet, span: Span) -
     } else {
         let starting_error_count = working_set.parse_errors.len();
 
-        let expr = parse_range(working_set, span);
-        if starting_error_count == working_set.parse_errors.len() {
+        if let Some(expr) = parse_range(working_set, span) {
             expr
         } else {
             working_set.parse_errors.truncate(starting_error_count);
             parse_full_cell_path(working_set, None, span)
         }
+    }
+}
+
+pub fn parse_raw_string(working_set: &mut StateWorkingSet, span: Span) -> Expression {
+    trace!("parsing: raw-string, with required delimiters");
+
+    let bytes = working_set.get_span_contents(span);
+
+    let prefix_sharp_cnt = if bytes.starts_with(b"r#") {
+        // actually `sharp_cnt` is always `index - 1`
+        // but create a variable here to make it clearer.
+        let mut sharp_cnt = 1;
+        let mut index = 2;
+        while index < bytes.len() && bytes[index] == b'#' {
+            index += 1;
+            sharp_cnt += 1;
+        }
+        sharp_cnt
+    } else {
+        working_set.error(ParseError::Expected("r#", span));
+        return garbage(working_set, span);
+    };
+    let expect_postfix_sharp_cnt = prefix_sharp_cnt;
+    // check the length of whole raw string.
+    // the whole raw string should contains at least
+    // 1(r) + prefix_sharp_cnt + 1(') + 1(') + postfix_sharp characters
+    if bytes.len() < prefix_sharp_cnt + expect_postfix_sharp_cnt + 3 {
+        working_set.error(ParseError::Unclosed('\''.into(), span));
+        return garbage(working_set, span);
+    }
+
+    // check for unbalanced # and single quotes.
+    let postfix_bytes = &bytes[bytes.len() - expect_postfix_sharp_cnt..bytes.len()];
+    if postfix_bytes.iter().any(|b| *b != b'#') {
+        working_set.error(ParseError::Unbalanced(
+            "prefix #".to_string(),
+            "postfix #".to_string(),
+            span,
+        ));
+        return garbage(working_set, span);
+    }
+    // check for unblanaced single quotes.
+    if bytes[1 + prefix_sharp_cnt] != b'\''
+        || bytes[bytes.len() - expect_postfix_sharp_cnt - 1] != b'\''
+    {
+        working_set.error(ParseError::Unclosed('\''.into(), span));
+        return garbage(working_set, span);
+    }
+
+    let bytes = &bytes[prefix_sharp_cnt + 1 + 1..bytes.len() - 1 - prefix_sharp_cnt];
+    if let Ok(token) = String::from_utf8(bytes.into()) {
+        Expression::new(working_set, Expr::RawString(token), span, Type::String)
+    } else {
+        working_set.error(ParseError::Expected("utf8 raw-string", span));
+        garbage(working_set, span)
     }
 }
 
@@ -1636,18 +2081,34 @@ pub fn parse_paren_expr(
 ) -> Expression {
     let starting_error_count = working_set.parse_errors.len();
 
-    let expr = parse_range(working_set, span);
+    if let Some(expr) = parse_range(working_set, span) {
+        return expr;
+    }
 
-    if starting_error_count == working_set.parse_errors.len() {
-        expr
-    } else {
-        working_set.parse_errors.truncate(starting_error_count);
+    working_set.parse_errors.truncate(starting_error_count);
 
-        if matches!(shape, SyntaxShape::Signature) {
-            parse_signature(working_set, span)
+    if let SyntaxShape::Signature = shape {
+        return parse_signature(working_set, span);
+    }
+
+    let fcp_expr = parse_full_cell_path(working_set, None, span);
+    let fcp_error_count = working_set.parse_errors.len();
+    if fcp_error_count > starting_error_count {
+        let malformed_subexpr = working_set.parse_errors[starting_error_count..]
+            .first()
+            .is_some_and(|e| match e {
+                ParseError::Unclosed(right, _) if (right == ")") => true,
+                ParseError::Unbalanced(left, right, _) if left == "(" && right == ")" => true,
+                _ => false,
+            });
+        if malformed_subexpr {
+            working_set.parse_errors.truncate(starting_error_count);
+            parse_string_interpolation(working_set, span)
         } else {
-            parse_full_cell_path(working_set, None, span)
+            fcp_expr
         }
+    } else {
+        fcp_expr
     }
 }
 
@@ -1669,58 +2130,58 @@ pub fn parse_brace_expr(
             format!("non-block value: {shape}"),
             span,
         ));
-        return Expression::garbage(span);
+        return Expression::garbage(working_set, span);
     }
 
     let bytes = working_set.get_span_contents(Span::new(span.start + 1, span.end - 1));
     let (tokens, _) = lex(bytes, span.start + 1, &[b'\r', b'\n', b'\t'], &[b':'], true);
 
-    let second_token = tokens
-        .first()
-        .map(|token| working_set.get_span_contents(token.span));
-
-    let second_token_contents = tokens.first().map(|token| token.contents);
-
-    let third_token = tokens
-        .get(1)
-        .map(|token| working_set.get_span_contents(token.span));
-
-    if second_token.is_none() {
+    match tokens.as_slice() {
         // If we're empty, that means an empty record or closure
-        if matches!(shape, SyntaxShape::Closure(_)) {
+        [] => match shape {
+            SyntaxShape::Closure(_) => parse_closure_expression(working_set, shape, span),
+            SyntaxShape::Block => parse_block_expression(working_set, span),
+            SyntaxShape::MatchBlock => parse_match_block_expression(working_set, span),
+            _ => parse_record(working_set, span),
+        },
+        [
+            Token {
+                contents: TokenContents::Pipe | TokenContents::PipePipe,
+                ..
+            },
+            ..,
+        ] => {
+            if let SyntaxShape::Block = shape {
+                working_set.error(ParseError::Mismatch("block".into(), "closure".into(), span));
+                return Expression::garbage(working_set, span);
+            }
             parse_closure_expression(working_set, shape, span)
-        } else if matches!(shape, SyntaxShape::Block) {
-            parse_block_expression(working_set, span)
-        } else if matches!(shape, SyntaxShape::MatchBlock) {
-            parse_match_block_expression(working_set, span)
-        } else {
-            parse_record(working_set, span)
         }
-    } else if matches!(second_token_contents, Some(TokenContents::Pipe))
-        || matches!(second_token_contents, Some(TokenContents::PipePipe))
-    {
-        parse_closure_expression(working_set, shape, span)
-    } else if matches!(third_token, Some(b":")) {
-        parse_full_cell_path(working_set, None, span)
-    } else if matches!(shape, SyntaxShape::Closure(_)) {
-        parse_closure_expression(working_set, shape, span)
-    } else if matches!(shape, SyntaxShape::Block) {
-        parse_block_expression(working_set, span)
-    } else if matches!(shape, SyntaxShape::MatchBlock) {
-        parse_match_block_expression(working_set, span)
-    } else if second_token.is_some_and(|c| {
-        c.len() > 3 && c.starts_with(b"...") && (c[3] == b'$' || c[3] == b'{' || c[3] == b'(')
-    }) {
-        parse_record(working_set, span)
-    } else if matches!(shape, SyntaxShape::Any) {
-        parse_closure_expression(working_set, shape, span)
-    } else {
-        working_set.error(ParseError::ExpectedWithStringMsg(
-            format!("non-block value: {shape}"),
-            span,
-        ));
+        [_, third, ..] if working_set.get_span_contents(third.span) == b":" => {
+            parse_full_cell_path(working_set, None, span)
+        }
+        [second, ..] => {
+            let second_bytes = working_set.get_span_contents(second.span);
+            match shape {
+                SyntaxShape::Closure(_) => parse_closure_expression(working_set, shape, span),
+                SyntaxShape::Block => parse_block_expression(working_set, span),
+                SyntaxShape::MatchBlock => parse_match_block_expression(working_set, span),
+                _ if second_bytes.starts_with(b"...")
+                    && second_bytes.get(3).is_some_and(|c| b"${(".contains(c)) =>
+                {
+                    parse_record(working_set, span)
+                }
+                SyntaxShape::Any => parse_closure_expression(working_set, shape, span),
+                _ => {
+                    working_set.error(ParseError::ExpectedWithStringMsg(
+                        format!("non-block value: {shape}"),
+                        span,
+                    ));
 
-        Expression::garbage(span)
+                    Expression::garbage(working_set, span)
+                }
+            }
+        }
     }
 }
 
@@ -1779,7 +2240,8 @@ pub fn parse_string_interpolation(working_set: &mut StateWorkingSet, span: Span)
                 0
             };
 
-            if current_byte == b'(' && (!double_quote || preceding_consecutive_backslashes % 2 == 0)
+            if current_byte == b'('
+                && (!double_quote || preceding_consecutive_backslashes.is_multiple_of(2))
             {
                 mode = InterpolationMode::Expression;
                 if token_start < b {
@@ -1795,12 +2257,12 @@ pub fn parse_string_interpolation(working_set: &mut StateWorkingSet, span: Span)
                         working_set.error(err);
                     }
 
-                    output.push(Expression {
-                        expr: Expr::String(String::from_utf8_lossy(&str_contents).to_string()),
+                    output.push(Expression::new(
+                        working_set,
+                        Expr::String(String::from_utf8_lossy(&str_contents).to_string()),
                         span,
-                        ty: Type::String,
-                        custom_completion: None,
-                    });
+                        Type::String,
+                    ));
                     token_start = b;
                 }
             }
@@ -1865,56 +2327,58 @@ pub fn parse_string_interpolation(working_set: &mut StateWorkingSet, span: Span)
                     working_set.error(err);
                 }
 
-                output.push(Expression {
-                    expr: Expr::String(String::from_utf8_lossy(&str_contents).to_string()),
+                output.push(Expression::new(
+                    working_set,
+                    Expr::String(String::from_utf8_lossy(&str_contents).to_string()),
                     span,
-                    ty: Type::String,
-                    custom_completion: None,
-                });
+                    Type::String,
+                ));
             }
         }
         InterpolationMode::Expression => {
             if token_start < end {
                 let span = Span::new(token_start, end);
 
-                let expr = parse_full_cell_path(working_set, None, span);
-                output.push(expr);
+                if delimiter_stack.is_empty() {
+                    let expr = parse_full_cell_path(working_set, None, span);
+                    output.push(expr);
+                }
             }
         }
     }
 
-    Expression {
-        expr: Expr::StringInterpolation(output),
+    Expression::new(
+        working_set,
+        Expr::StringInterpolation(output),
         span,
-        ty: Type::String,
-        custom_completion: None,
-    }
+        Type::String,
+    )
 }
 
 pub fn parse_variable_expr(working_set: &mut StateWorkingSet, span: Span) -> Expression {
     let contents = working_set.get_span_contents(span);
 
     if contents == b"$nu" {
-        return Expression {
-            expr: Expr::Var(nu_protocol::NU_VARIABLE_ID),
+        return Expression::new(
+            working_set,
+            Expr::Var(nu_protocol::NU_VARIABLE_ID),
             span,
-            ty: Type::Any,
-            custom_completion: None,
-        };
+            Type::Any,
+        );
     } else if contents == b"$in" {
-        return Expression {
-            expr: Expr::Var(nu_protocol::IN_VARIABLE_ID),
+        return Expression::new(
+            working_set,
+            Expr::Var(nu_protocol::IN_VARIABLE_ID),
             span,
-            ty: Type::Any,
-            custom_completion: None,
-        };
+            Type::Any,
+        );
     } else if contents == b"$env" {
-        return Expression {
-            expr: Expr::Var(nu_protocol::ENV_VARIABLE_ID),
+        return Expression::new(
+            working_set,
+            Expr::Var(nu_protocol::ENV_VARIABLE_ID),
             span,
-            ty: Type::Any,
-            custom_completion: None,
-        };
+            Type::Any,
+        );
     }
 
     let name = if contents.starts_with(b"$") {
@@ -1923,21 +2387,33 @@ pub fn parse_variable_expr(working_set: &mut StateWorkingSet, span: Span) -> Exp
         String::from_utf8_lossy(contents).to_string()
     };
 
-    if let Some(id) = parse_variable(working_set, span) {
-        Expression {
-            expr: Expr::Var(id),
+    let bytes = working_set.get_span_contents(span);
+    let suggestion = || {
+        DidYouMean::new(
+            &working_set.list_variables(),
+            working_set.get_span_contents(span),
+        )
+    };
+    if !is_variable(bytes) {
+        working_set.error(ParseError::ExpectedWithDidYouMean(
+            "valid variable name",
+            suggestion(),
             span,
-            ty: working_set.get_variable(id).ty.clone(),
-            custom_completion: None,
-        }
+        ));
+        garbage(working_set, span)
+    } else if let Some(id) = working_set.find_variable(bytes) {
+        Expression::new(
+            working_set,
+            Expr::Var(id),
+            span,
+            working_set.get_variable(id).ty.clone(),
+        )
     } else if working_set.get_env_var(&name).is_some() {
         working_set.error(ParseError::EnvVarNotVar(name, span));
-        garbage(span)
+        garbage(working_set, span)
     } else {
-        let ws = &*working_set;
-        let suggestion = DidYouMean::new(&ws.list_variables(), ws.get_span_contents(span));
-        working_set.error(ParseError::VariableNotFound(suggestion, span));
-        garbage(span)
+        working_set.error(ParseError::VariableNotFound(suggestion(), span));
+        garbage(working_set, span)
     }
 }
 
@@ -1947,9 +2423,55 @@ pub fn parse_cell_path(
     expect_dot: bool,
 ) -> Vec<PathMember> {
     enum TokenType {
-        Dot,           // .
-        QuestionOrDot, // ? or .
-        PathMember,    // an int or string, like `1` or `foo`
+        Dot,              // .
+        DotOrSign,        // . or ? or !
+        DotOrExclamation, // . or !
+        DotOrQuestion,    // . or ?
+        PathMember,       // an int or string, like `1` or `foo`
+    }
+
+    enum ModifyMember {
+        No,
+        Optional,
+        Insensitive,
+    }
+
+    impl TokenType {
+        fn expect(&mut self, byte: u8) -> Result<ModifyMember, &'static str> {
+            match (&*self, byte) {
+                (Self::PathMember, _) => {
+                    *self = Self::DotOrSign;
+                    Ok(ModifyMember::No)
+                }
+                (
+                    Self::Dot | Self::DotOrSign | Self::DotOrExclamation | Self::DotOrQuestion,
+                    b'.',
+                ) => {
+                    *self = Self::PathMember;
+                    Ok(ModifyMember::No)
+                }
+                (Self::DotOrSign, b'!') => {
+                    *self = Self::DotOrQuestion;
+                    Ok(ModifyMember::Insensitive)
+                }
+                (Self::DotOrSign, b'?') => {
+                    *self = Self::DotOrExclamation;
+                    Ok(ModifyMember::Optional)
+                }
+                (Self::DotOrSign, _) => Err(". or ! or ?"),
+                (Self::DotOrExclamation, b'!') => {
+                    *self = Self::Dot;
+                    Ok(ModifyMember::Insensitive)
+                }
+                (Self::DotOrExclamation, _) => Err(". or !"),
+                (Self::DotOrQuestion, b'?') => {
+                    *self = Self::Dot;
+                    Ok(ModifyMember::Optional)
+                }
+                (Self::DotOrQuestion, _) => Err(". or ?"),
+                (Self::Dot, _) => Err("."),
+            }
+        }
     }
 
     // Parsing a cell path is essentially a state machine, and this is the state
@@ -1964,73 +2486,68 @@ pub fn parse_cell_path(
     for path_element in tokens {
         let bytes = working_set.get_span_contents(path_element.span);
 
-        match expected_token {
-            TokenType::Dot => {
-                if bytes.len() != 1 || bytes[0] != b'.' {
-                    working_set.error(ParseError::Expected(".", path_element.span));
-                    return tail;
-                }
-                expected_token = TokenType::PathMember;
-            }
-            TokenType::QuestionOrDot => {
-                if bytes.len() == 1 && bytes[0] == b'.' {
-                    expected_token = TokenType::PathMember;
-                } else if bytes.len() == 1 && bytes[0] == b'?' {
-                    if let Some(last) = tail.last_mut() {
-                        match last {
-                            PathMember::String {
-                                ref mut optional, ..
-                            } => *optional = true,
-                            PathMember::Int {
-                                ref mut optional, ..
-                            } => *optional = true,
-                        }
-                    }
-                    expected_token = TokenType::Dot;
-                } else {
-                    working_set.error(ParseError::Expected(". or ?", path_element.span));
-                    return tail;
-                }
-            }
-            TokenType::PathMember => {
-                let starting_error_count = working_set.parse_errors.len();
+        // both parse_int and parse_string require their source to be non-empty
+        // all cases where `bytes` is empty is an error
+        let Some((&first, rest)) = bytes.split_first() else {
+            working_set.error(ParseError::Expected("string", path_element.span));
+            return tail;
+        };
+        let single_char = rest.is_empty();
 
-                let expr = parse_int(working_set, path_element.span);
-                working_set.parse_errors.truncate(starting_error_count);
+        if let TokenType::PathMember = expected_token {
+            let starting_error_count = working_set.parse_errors.len();
 
-                match expr {
-                    Expression {
-                        expr: Expr::Int(val),
-                        span,
-                        ..
-                    } => tail.push(PathMember::Int {
-                        val: val as usize,
-                        span,
-                        optional: false,
-                    }),
-                    _ => {
-                        let result = parse_string(working_set, path_element.span);
-                        match result {
-                            Expression {
-                                expr: Expr::String(string),
+            let expr = parse_int(working_set, path_element.span);
+            working_set.parse_errors.truncate(starting_error_count);
+
+            match expr {
+                Expression {
+                    expr: Expr::Int(val),
+                    span,
+                    ..
+                } => tail.push(PathMember::Int {
+                    val: val as usize,
+                    span,
+                    optional: false,
+                }),
+                _ => {
+                    let result = parse_string(working_set, path_element.span);
+                    match result {
+                        Expression {
+                            expr: Expr::String(string),
+                            span,
+                            ..
+                        } => {
+                            tail.push(PathMember::String {
+                                val: string,
                                 span,
-                                ..
-                            } => {
-                                tail.push(PathMember::String {
-                                    val: string,
-                                    span,
-                                    optional: false,
-                                });
-                            }
-                            _ => {
-                                working_set
-                                    .error(ParseError::Expected("string", path_element.span));
-                                return tail;
-                            }
+                                optional: false,
+                                casing: Casing::Sensitive,
+                            });
+                        }
+                        _ => {
+                            working_set.error(ParseError::Expected("string", path_element.span));
+                            return tail;
                         }
                     }
                 }
-                expected_token = TokenType::QuestionOrDot;
+            }
+            expected_token = TokenType::DotOrSign;
+        } else {
+            match expected_token.expect(if single_char { first } else { b' ' }) {
+                Ok(modify) => {
+                    if let Some(last) = tail.last_mut() {
+                        match modify {
+                            ModifyMember::No => {}
+                            ModifyMember::Optional => last.make_optional(),
+                            ModifyMember::Insensitive => last.make_insensitive(),
+                        }
+                    };
+                }
+                Err(expected) => {
+                    working_set.error(ParseError::Expected(expected, path_element.span));
+                    return tail;
+                }
             }
         }
     }
@@ -2041,7 +2558,13 @@ pub fn parse_cell_path(
 pub fn parse_simple_cell_path(working_set: &mut StateWorkingSet, span: Span) -> Expression {
     let source = working_set.get_span_contents(span);
 
-    let (tokens, err) = lex(source, span.start, &[b'\n', b'\r'], &[b'.', b'?'], true);
+    let (tokens, err) = lex(
+        source,
+        span.start,
+        &[b'\n', b'\r'],
+        &[b'.', b'?', b'!'],
+        true,
+    );
     if let Some(err) = err {
         working_set.error(err)
     }
@@ -2050,12 +2573,12 @@ pub fn parse_simple_cell_path(working_set: &mut StateWorkingSet, span: Span) -> 
 
     let cell_path = parse_cell_path(working_set, tokens, false);
 
-    Expression {
-        expr: Expr::CellPath(CellPath { members: cell_path }),
+    Expression::new(
+        working_set,
+        Expr::CellPath(CellPath { members: cell_path }),
         span,
-        ty: Type::CellPath,
-        custom_completion: None,
-    }
+        Type::CellPath,
+    )
 }
 
 pub fn parse_full_cell_path(
@@ -2067,7 +2590,13 @@ pub fn parse_full_cell_path(
     let full_cell_span = span;
     let source = working_set.get_span_contents(span);
 
-    let (tokens, err) = lex(source, span.start, &[b'\n', b'\r'], &[b'.', b'?'], true);
+    let (tokens, err) = lex(
+        source,
+        span.start,
+        &[b'\n', b'\r'],
+        &[b'.', b'?', b'!'],
+        true,
+    );
     if let Some(err) = err {
         working_set.error(err)
     }
@@ -2081,6 +2610,7 @@ pub fn parse_full_cell_path(
             let head_span = head.span;
             let mut start = head.span.start;
             let mut end = head.span.end;
+            let mut is_closed = true;
 
             if bytes.starts_with(b"(") {
                 start += 1;
@@ -2089,6 +2619,7 @@ pub fn parse_full_cell_path(
                 end -= 1;
             } else {
                 working_set.error(ParseError::Unclosed(")".into(), Span::new(end, end)));
+                is_closed = false;
             }
 
             let span = Span::new(start, end);
@@ -2102,26 +2633,21 @@ pub fn parse_full_cell_path(
 
             // Creating a Type scope to parse the new block. This will keep track of
             // the previous input type found in that block
-            let output = parse_block(working_set, &output, span, true, true);
+            let output = parse_block(working_set, &output, span, is_closed, true);
 
             let ty = output.output_type();
 
-            let block_id = working_set.add_block(output);
+            let block_id = working_set.add_block(Arc::new(output));
             tokens.next();
 
             (
-                Expression {
-                    expr: Expr::Subexpression(block_id),
-                    span: head_span,
-                    ty,
-                    custom_completion: None,
-                },
+                Expression::new(working_set, Expr::Subexpression(block_id), head_span, ty),
                 true,
             )
         } else if bytes.starts_with(b"[") {
             trace!("parsing: table head of full cell path");
 
-            let output = parse_table_expression(working_set, head.span);
+            let output = parse_table_expression(working_set, head.span, &SyntaxShape::Any);
 
             tokens.next();
 
@@ -2144,12 +2670,7 @@ pub fn parse_full_cell_path(
         } else if let Some(var_id) = implicit_head {
             trace!("parsing: implicit head of full cell path");
             (
-                Expression {
-                    expr: Expr::Var(var_id),
-                    span: head.span,
-                    ty: Type::Any,
-                    custom_completion: None,
-                },
+                Expression::new(working_set, Expr::Var(var_id), head.span, Type::Any),
                 false,
             )
         } else {
@@ -2158,26 +2679,27 @@ pub fn parse_full_cell_path(
                 String::from_utf8_lossy(bytes).to_string(),
                 span,
             ));
-            return garbage(span);
+            return garbage(working_set, span);
         };
 
         let tail = parse_cell_path(working_set, tokens, expect_dot);
+        // FIXME: Get the type of the data at the tail using follow_cell_path() (or something)
+        let ty = if !tail.is_empty() {
+            // Until the aforementioned fix is implemented, this is necessary to allow mutable list upserts
+            // such as $a.1 = 2 to work correctly.
+            Type::Any
+        } else {
+            head.ty.clone()
+        };
 
-        Expression {
-            // FIXME: Get the type of the data at the tail using follow_cell_path() (or something)
-            ty: if !tail.is_empty() {
-                // Until the aforementioned fix is implemented, this is necessary to allow mutable list upserts
-                // such as $a.1 = 2 to work correctly.
-                Type::Any
-            } else {
-                head.ty.clone()
-            },
-            expr: Expr::FullCellPath(Box::new(FullCellPath { head, tail })),
-            span: full_cell_span,
-            custom_completion: None,
-        }
+        Expression::new(
+            working_set,
+            Expr::FullCellPath(Box::new(FullCellPath { head, tail })),
+            full_cell_span,
+            ty,
+        )
     } else {
-        garbage(span)
+        garbage(working_set, span)
     }
 }
 
@@ -2188,18 +2710,18 @@ pub fn parse_directory(working_set: &mut StateWorkingSet, span: Span) -> Express
     trace!("parsing: directory");
 
     if err.is_none() {
-        trace!("-- found {}", token);
+        trace!("-- found {token}");
 
-        Expression {
-            expr: Expr::Directory(token, quoted),
+        Expression::new(
+            working_set,
+            Expr::Directory(token, quoted),
             span,
-            ty: Type::String,
-            custom_completion: None,
-        }
+            Type::String,
+        )
     } else {
         working_set.error(ParseError::Expected("directory", span));
 
-        garbage(span)
+        garbage(working_set, span)
     }
 }
 
@@ -2210,20 +2732,21 @@ pub fn parse_filepath(working_set: &mut StateWorkingSet, span: Span) -> Expressi
     trace!("parsing: filepath");
 
     if err.is_none() {
-        trace!("-- found {}", token);
+        trace!("-- found {token}");
 
-        Expression {
-            expr: Expr::Filepath(token, quoted),
+        Expression::new(
+            working_set,
+            Expr::Filepath(token, quoted),
             span,
-            ty: Type::String,
-            custom_completion: None,
-        }
+            Type::String,
+        )
     } else {
         working_set.error(ParseError::Expected("filepath", span));
 
-        garbage(span)
+        garbage(working_set, span)
     }
 }
+
 /// Parse a datetime type, eg '2022-02-02'
 pub fn parse_datetime(working_set: &mut StateWorkingSet, span: Span) -> Expression {
     trace!("parsing: datetime");
@@ -2238,45 +2761,30 @@ pub fn parse_datetime(working_set: &mut StateWorkingSet, span: Span) -> Expressi
         || bytes[4] != b'-'
     {
         working_set.error(ParseError::Expected("datetime", span));
-        return garbage(span);
+        return garbage(working_set, span);
     }
 
     let token = String::from_utf8_lossy(bytes).to_string();
 
     if let Ok(datetime) = chrono::DateTime::parse_from_rfc3339(&token) {
-        return Expression {
-            expr: Expr::DateTime(datetime),
-            span,
-            ty: Type::Date,
-            custom_completion: None,
-        };
+        return Expression::new(working_set, Expr::DateTime(datetime), span, Type::Date);
     }
 
     // Just the date
     let just_date = token.clone() + "T00:00:00+00:00";
     if let Ok(datetime) = chrono::DateTime::parse_from_rfc3339(&just_date) {
-        return Expression {
-            expr: Expr::DateTime(datetime),
-            span,
-            ty: Type::Date,
-            custom_completion: None,
-        };
+        return Expression::new(working_set, Expr::DateTime(datetime), span, Type::Date);
     }
 
     // Date and time, assume UTC
     let datetime = token + "+00:00";
     if let Ok(datetime) = chrono::DateTime::parse_from_rfc3339(&datetime) {
-        return Expression {
-            expr: Expr::DateTime(datetime),
-            span,
-            ty: Type::Date,
-            custom_completion: None,
-        };
+        return Expression::new(working_set, Expr::DateTime(datetime), span, Type::Date);
     }
 
     working_set.error(ParseError::Expected("datetime", span));
 
-    garbage(span)
+    garbage(working_set, span)
 }
 
 /// Parse a duration type, eg '10day'
@@ -2286,14 +2794,17 @@ pub fn parse_duration(working_set: &mut StateWorkingSet, span: Span) -> Expressi
     let bytes = working_set.get_span_contents(span);
 
     match parse_unit_value(bytes, span, DURATION_UNIT_GROUPS, Type::Duration, |x| x) {
-        Some(Ok(expr)) => expr,
+        Some(Ok(expr)) => {
+            let span_id = working_set.add_span(span);
+            expr.with_span_id(span_id)
+        }
         Some(Err(mk_err_for)) => {
             working_set.error(mk_err_for("duration"));
-            garbage(span)
+            garbage(working_set, span)
         }
         None => {
             working_set.error(ParseError::Expected("duration with valid units", span));
-            garbage(span)
+            garbage(working_set, span)
         }
     }
 }
@@ -2307,20 +2818,23 @@ pub fn parse_filesize(working_set: &mut StateWorkingSet, span: Span) -> Expressi
     // the hex digit `b` might be mistaken for the unit `b`, so check that first
     if bytes.starts_with(b"0x") {
         working_set.error(ParseError::Expected("filesize with valid units", span));
-        return garbage(span);
+        return garbage(working_set, span);
     }
 
     match parse_unit_value(bytes, span, FILESIZE_UNIT_GROUPS, Type::Filesize, |x| {
         x.to_ascii_uppercase()
     }) {
-        Some(Ok(expr)) => expr,
+        Some(Ok(expr)) => {
+            let span_id = working_set.add_span(span);
+            expr.with_span_id(span_id)
+        }
         Some(Err(mk_err_for)) => {
             working_set.error(mk_err_for("filesize"));
-            garbage(span)
+            garbage(working_set, span)
         }
         None => {
             working_set.error(ParseError::Expected("filesize with valid units", span));
-            garbage(span)
+            garbage(working_set, span)
         }
     }
 }
@@ -2341,13 +2855,19 @@ pub fn parse_unit_value<'res>(
         return None;
     }
 
-    let value = transform(String::from_utf8_lossy(bytes).into());
+    // Bail if not UTF-8
+    let value = transform(str::from_utf8(bytes).ok()?.into());
 
     if let Some((unit, name, convert)) = unit_groups.iter().find(|x| value.ends_with(x.1)) {
         let lhs_len = value.len() - name.len();
-        let lhs = strip_underscores(value[..lhs_len].as_bytes());
+        let lhs = strip_underscores(&value.as_bytes()[..lhs_len]);
         let lhs_span = Span::new(span.start, span.start + lhs_len);
         let unit_span = Span::new(span.start + lhs_len, span.end);
+        if lhs.ends_with('$') {
+            // If `parse_unit_value` has higher precedence over `parse_range`,
+            // a variable with the name of a unit could otherwise not be used as the end of a range.
+            return None;
+        }
 
         let (decimal_part, number_part) = modf(match lhs.parse::<f64>() {
             Ok(it) => it,
@@ -2363,32 +2883,53 @@ pub fn parse_unit_value<'res>(
             }
         });
 
-        let (num, unit) = match convert {
-            Some(convert_to) => (
-                ((number_part * convert_to.1 as f64) + (decimal_part * convert_to.1 as f64)) as i64,
-                convert_to.0,
-            ),
-            None => (number_part as i64, *unit),
+        let mut unit = match convert {
+            Some(convert_to) => convert_to.0,
+            None => *unit,
         };
 
-        trace!("-- found {} {:?}", num, unit);
-        let expr = Expression {
-            expr: Expr::ValueWithUnit(
-                Box::new(Expression {
-                    expr: Expr::Int(num),
-                    span: lhs_span,
-                    ty: Type::Number,
-                    custom_completion: None,
-                }),
-                Spanned {
-                    item: unit,
-                    span: unit_span,
-                },
-            ),
-            span,
-            ty,
-            custom_completion: None,
+        let num_float = match convert {
+            Some(convert_to) => {
+                (number_part * convert_to.1 as f64) + (decimal_part * convert_to.1 as f64)
+            }
+            None => number_part,
         };
+
+        // Convert all durations to nanoseconds, and filesizes to bytes,
+        // to minimize loss of precision
+        let factor = match ty {
+            Type::Filesize => unit_to_byte_factor(&unit),
+            Type::Duration => unit_to_ns_factor(&unit),
+            _ => None,
+        };
+
+        let num = match factor {
+            Some(factor) => {
+                let num_base = num_float * factor;
+                if i64::MIN as f64 <= num_base && num_base <= i64::MAX as f64 {
+                    unit = if ty == Type::Filesize {
+                        Unit::Filesize(FilesizeUnit::B)
+                    } else {
+                        Unit::Nanosecond
+                    };
+                    num_base as i64
+                } else {
+                    // not safe to convert, because of the overflow
+                    num_float as i64
+                }
+            }
+            None => num_float as i64,
+        };
+
+        trace!("-- found {num} {unit:?}");
+        let value = ValueWithUnit {
+            expr: Expression::new_unknown(Expr::Int(num), lhs_span, Type::Number),
+            unit: Spanned {
+                item: unit,
+                span: unit_span,
+            },
+        };
+        let expr = Expression::new_unknown(Expr::ValueWithUnit(Box::new(value)), span, ty);
 
         Some(Ok(expr))
     } else {
@@ -2397,19 +2938,67 @@ pub fn parse_unit_value<'res>(
 }
 
 pub const FILESIZE_UNIT_GROUPS: &[UnitGroup] = &[
-    (Unit::Kilobyte, "KB", Some((Unit::Byte, 1000))),
-    (Unit::Megabyte, "MB", Some((Unit::Kilobyte, 1000))),
-    (Unit::Gigabyte, "GB", Some((Unit::Megabyte, 1000))),
-    (Unit::Terabyte, "TB", Some((Unit::Gigabyte, 1000))),
-    (Unit::Petabyte, "PB", Some((Unit::Terabyte, 1000))),
-    (Unit::Exabyte, "EB", Some((Unit::Petabyte, 1000))),
-    (Unit::Kibibyte, "KIB", Some((Unit::Byte, 1024))),
-    (Unit::Mebibyte, "MIB", Some((Unit::Kibibyte, 1024))),
-    (Unit::Gibibyte, "GIB", Some((Unit::Mebibyte, 1024))),
-    (Unit::Tebibyte, "TIB", Some((Unit::Gibibyte, 1024))),
-    (Unit::Pebibyte, "PIB", Some((Unit::Tebibyte, 1024))),
-    (Unit::Exbibyte, "EIB", Some((Unit::Pebibyte, 1024))),
-    (Unit::Byte, "B", None),
+    (
+        Unit::Filesize(FilesizeUnit::KB),
+        "KB",
+        Some((Unit::Filesize(FilesizeUnit::B), 1000)),
+    ),
+    (
+        Unit::Filesize(FilesizeUnit::MB),
+        "MB",
+        Some((Unit::Filesize(FilesizeUnit::KB), 1000)),
+    ),
+    (
+        Unit::Filesize(FilesizeUnit::GB),
+        "GB",
+        Some((Unit::Filesize(FilesizeUnit::MB), 1000)),
+    ),
+    (
+        Unit::Filesize(FilesizeUnit::TB),
+        "TB",
+        Some((Unit::Filesize(FilesizeUnit::GB), 1000)),
+    ),
+    (
+        Unit::Filesize(FilesizeUnit::PB),
+        "PB",
+        Some((Unit::Filesize(FilesizeUnit::TB), 1000)),
+    ),
+    (
+        Unit::Filesize(FilesizeUnit::EB),
+        "EB",
+        Some((Unit::Filesize(FilesizeUnit::PB), 1000)),
+    ),
+    (
+        Unit::Filesize(FilesizeUnit::KiB),
+        "KIB",
+        Some((Unit::Filesize(FilesizeUnit::B), 1024)),
+    ),
+    (
+        Unit::Filesize(FilesizeUnit::MiB),
+        "MIB",
+        Some((Unit::Filesize(FilesizeUnit::KiB), 1024)),
+    ),
+    (
+        Unit::Filesize(FilesizeUnit::GiB),
+        "GIB",
+        Some((Unit::Filesize(FilesizeUnit::MiB), 1024)),
+    ),
+    (
+        Unit::Filesize(FilesizeUnit::TiB),
+        "TIB",
+        Some((Unit::Filesize(FilesizeUnit::GiB), 1024)),
+    ),
+    (
+        Unit::Filesize(FilesizeUnit::PiB),
+        "PIB",
+        Some((Unit::Filesize(FilesizeUnit::TiB), 1024)),
+    ),
+    (
+        Unit::Filesize(FilesizeUnit::EiB),
+        "EIB",
+        Some((Unit::Filesize(FilesizeUnit::PiB), 1024)),
+    ),
+    (Unit::Filesize(FilesizeUnit::B), "B", None),
 ];
 
 pub const DURATION_UNIT_GROUPS: &[UnitGroup] = &[
@@ -2436,11 +3025,46 @@ pub const DURATION_UNIT_GROUPS: &[UnitGroup] = &[
     (Unit::Week, "wk", Some((Unit::Day, 7))),
 ];
 
+fn unit_to_ns_factor(unit: &Unit) -> Option<f64> {
+    match unit {
+        Unit::Nanosecond => Some(1.0),
+        Unit::Microsecond => Some(1_000.0),
+        Unit::Millisecond => Some(1_000_000.0),
+        Unit::Second => Some(1_000_000_000.0),
+        Unit::Minute => Some(60.0 * 1_000_000_000.0),
+        Unit::Hour => Some(60.0 * 60.0 * 1_000_000_000.0),
+        Unit::Day => Some(24.0 * 60.0 * 60.0 * 1_000_000_000.0),
+        Unit::Week => Some(7.0 * 24.0 * 60.0 * 60.0 * 1_000_000_000.0),
+        _ => None,
+    }
+}
+
+fn unit_to_byte_factor(unit: &Unit) -> Option<f64> {
+    match unit {
+        Unit::Filesize(FilesizeUnit::B) => Some(1.0),
+        Unit::Filesize(FilesizeUnit::KB) => Some(1_000.0),
+        Unit::Filesize(FilesizeUnit::MB) => Some(1_000_000.0),
+        Unit::Filesize(FilesizeUnit::GB) => Some(1_000_000_000.0),
+        Unit::Filesize(FilesizeUnit::TB) => Some(1_000_000_000_000.0),
+        Unit::Filesize(FilesizeUnit::PB) => Some(1_000_000_000_000_000.0),
+        Unit::Filesize(FilesizeUnit::EB) => Some(1_000_000_000_000_000_000.0),
+        Unit::Filesize(FilesizeUnit::KiB) => Some(1024.0),
+        Unit::Filesize(FilesizeUnit::MiB) => Some(1024.0 * 1024.0),
+        Unit::Filesize(FilesizeUnit::GiB) => Some(1024.0 * 1024.0 * 1024.0),
+        Unit::Filesize(FilesizeUnit::TiB) => Some(1024.0 * 1024.0 * 1024.0 * 1024.0),
+        Unit::Filesize(FilesizeUnit::PiB) => Some(1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0),
+        Unit::Filesize(FilesizeUnit::EiB) => {
+            Some(1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0)
+        }
+        _ => None,
+    }
+}
+
 // Borrowed from libm at https://github.com/rust-lang/libm/blob/master/src/math/modf.rs
 fn modf(x: f64) -> (f64, f64) {
     let rv2: f64;
     let mut u = x.to_bits();
-    let e = ((u >> 52 & 0x7ff) as i32) - 0x3ff;
+    let e = (((u >> 52) & 0x7ff) as i32) - 0x3ff;
 
     /* no fractional part */
     if e >= 52 {
@@ -2478,18 +3102,18 @@ pub fn parse_glob_pattern(working_set: &mut StateWorkingSet, span: Span) -> Expr
     trace!("parsing: glob pattern");
 
     if err.is_none() {
-        trace!("-- found {}", token);
+        trace!("-- found {token}");
 
-        Expression {
-            expr: Expr::GlobPattern(token, quoted),
+        Expression::new(
+            working_set,
+            Expr::GlobPattern(token, quoted),
             span,
-            ty: Type::Glob,
-            custom_completion: None,
-        }
+            Type::Glob,
+        )
     } else {
         working_set.error(ParseError::Expected("glob pattern string", span));
 
-        garbage(span)
+        garbage(working_set, span)
     }
 }
 
@@ -2620,21 +3244,21 @@ pub fn unescape_string(bytes: &[u8], span: Span) -> (Vec<u8>, Option<ParseError>
                     if (1..=6).contains(&digits.len()) {
                         let int = u32::from_str_radix(&digits, 16);
 
-                        if let Ok(int) = int {
-                            if int <= 0x10ffff {
-                                let result = char::from_u32(int);
+                        if let Ok(int) = int
+                            && int <= 0x10ffff
+                        {
+                            let result = char::from_u32(int);
 
-                                if let Some(result) = result {
-                                    let mut buffer = vec![0; 4];
-                                    let result = result.encode_utf8(&mut buffer);
+                            if let Some(result) = result {
+                                let mut buffer = [0; 4];
+                                let result = result.encode_utf8(&mut buffer);
 
-                                    for elem in result.bytes() {
-                                        output.push(elem);
-                                    }
-
-                                    idx = cur_idx;
-                                    continue 'us_loop;
+                                for elem in result.bytes() {
+                                    output.push(elem);
                                 }
+
+                                idx = cur_idx;
+                                continue 'us_loop;
                             }
                         }
                     }
@@ -2695,12 +3319,42 @@ pub fn parse_string(working_set: &mut StateWorkingSet, span: Span) -> Expression
 
     if bytes.is_empty() {
         working_set.error(ParseError::Expected("String", span));
-        return Expression::garbage(span);
+        return Expression::garbage(working_set, span);
     }
 
     // Check for bare word interpolation
     if bytes[0] != b'\'' && bytes[0] != b'"' && bytes[0] != b'`' && bytes.contains(&b'(') {
         return parse_string_interpolation(working_set, span);
+    }
+    // Check for unbalanced quotes:
+    {
+        if bytes.starts_with(b"\"")
+            && (bytes.iter().filter(|ch| **ch == b'"').count() > 1 && !bytes.ends_with(b"\""))
+        {
+            let close_delimiter_index = bytes
+                .iter()
+                .skip(1)
+                .position(|ch| *ch == b'"')
+                .expect("Already check input bytes contains at least two double quotes");
+            // needs `+2` rather than `+1`, because we have skip 1 to find close_delimiter_index before.
+            let span = Span::new(span.start + close_delimiter_index + 2, span.end);
+            working_set.error(ParseError::ExtraTokensAfterClosingDelimiter(span));
+            return garbage(working_set, span);
+        }
+
+        if bytes.starts_with(b"\'")
+            && (bytes.iter().filter(|ch| **ch == b'\'').count() > 1 && !bytes.ends_with(b"\'"))
+        {
+            let close_delimiter_index = bytes
+                .iter()
+                .skip(1)
+                .position(|ch| *ch == b'\'')
+                .expect("Already check input bytes contains at least two double quotes");
+            // needs `+2` rather than `+1`, because we have skip 1 to find close_delimiter_index before.
+            let span = Span::new(span.start + close_delimiter_index + 2, span.end);
+            working_set.error(ParseError::ExtraTokensAfterClosingDelimiter(span));
+            return garbage(working_set, span);
+        }
     }
 
     let (s, err) = unescape_unquote_string(bytes, span);
@@ -2708,12 +3362,7 @@ pub fn parse_string(working_set: &mut StateWorkingSet, span: Span) -> Expression
         working_set.error(err);
     }
 
-    Expression {
-        expr: Expr::String(s),
-        span,
-        ty: Type::String,
-        custom_completion: None,
-    }
+    Expression::new(working_set, Expr::String(s), span, Type::String)
 }
 
 fn is_quoted(bytes: &[u8]) -> bool {
@@ -2735,11 +3384,15 @@ pub fn parse_string_strict(working_set: &mut StateWorkingSet, span: Span) -> Exp
         };
         if bytes.starts_with(b"\"") && (bytes.len() == 1 || !bytes.ends_with(b"\"")) {
             working_set.error(ParseError::Unclosed("\"".into(), span));
-            return garbage(span);
+            return garbage(working_set, span);
         }
         if bytes.starts_with(b"\'") && (bytes.len() == 1 || !bytes.ends_with(b"\'")) {
             working_set.error(ParseError::Unclosed("\'".into(), span));
-            return garbage(span);
+            return garbage(working_set, span);
+        }
+        if bytes.starts_with(b"r#") && (bytes.len() == 1 || !bytes.ends_with(b"#")) {
+            working_set.error(ParseError::Unclosed("r#".into(), span));
+            return garbage(working_set, span);
         }
     }
 
@@ -2756,30 +3409,20 @@ pub fn parse_string_strict(working_set: &mut StateWorkingSet, span: Span) -> Exp
     };
 
     if let Ok(token) = String::from_utf8(bytes.into()) {
-        trace!("-- found {}", token);
+        trace!("-- found {token}");
 
         if quoted {
-            Expression {
-                expr: Expr::String(token),
-                span,
-                ty: Type::String,
-                custom_completion: None,
-            }
+            Expression::new(working_set, Expr::String(token), span, Type::String)
         } else if token.contains(' ') {
             working_set.error(ParseError::Expected("string", span));
 
-            garbage(span)
+            garbage(working_set, span)
         } else {
-            Expression {
-                expr: Expr::String(token),
-                span,
-                ty: Type::String,
-                custom_completion: None,
-            }
+            Expression::new(working_set, Expr::String(token), span, Type::String)
         }
     } else {
         working_set.error(ParseError::Expected("string", span));
-        garbage(span)
+        garbage(working_set, span)
     }
 }
 
@@ -2787,24 +3430,32 @@ pub fn parse_import_pattern(working_set: &mut StateWorkingSet, spans: &[Span]) -
     let Some(head_span) = spans.first() else {
         working_set.error(ParseError::WrongImportPattern(
             "needs at least one component of import pattern".to_string(),
-            span(spans),
+            Span::concat(spans),
         ));
-        return garbage(span(spans));
+        return garbage(working_set, Span::concat(spans));
     };
 
     let head_expr = parse_value(working_set, *head_span, &SyntaxShape::Any);
 
     let (maybe_module_id, head_name) = match eval_constant(working_set, &head_expr) {
+        Ok(Value::Nothing { .. }) => {
+            return Expression::new(
+                working_set,
+                Expr::Nothing,
+                Span::concat(spans),
+                Type::Nothing,
+            );
+        }
         Ok(val) => match val.coerce_into_string() {
             Ok(s) => (working_set.find_module(s.as_bytes()), s.into_bytes()),
             Err(err) => {
-                working_set.error(err.wrap(working_set, span(spans)));
-                return garbage(span(spans));
+                working_set.error(err.wrap(working_set, Span::concat(spans)));
+                return garbage(working_set, Span::concat(spans));
             }
         },
         Err(err) => {
-            working_set.error(err.wrap(working_set, span(spans)));
-            return garbage(span(spans));
+            working_set.error(err.wrap(working_set, Span::concat(spans)));
+            return garbage(working_set, Span::concat(spans));
         }
     };
 
@@ -2830,18 +3481,15 @@ pub fn parse_import_pattern(working_set: &mut StateWorkingSet, spans: &[Span]) -
                     "list"
                 };
                 working_set.error(ParseError::WrongImportPattern(
-                    format!(
-                        "{} member can be only at the end of an import pattern",
-                        what
-                    ),
+                    format!("{what} member can be only at the end of an import pattern"),
                     prev_span,
                 ));
-                return Expression {
-                    expr: Expr::ImportPattern(import_pattern),
-                    span: prev_span,
-                    ty: Type::List(Box::new(Type::String)),
-                    custom_completion: None,
-                };
+                return Expression::new(
+                    working_set,
+                    Expr::ImportPattern(Box::new(import_pattern)),
+                    prev_span,
+                    Type::List(Box::new(Type::String)),
+                );
             }
 
             let tail = working_set.get_span_contents(*tail_span);
@@ -2862,9 +3510,19 @@ pub fn parse_import_pattern(working_set: &mut StateWorkingSet, spans: &[Span]) -
                     ..
                 } = result
                 {
-                    for expr in list {
-                        let contents = working_set.get_span_contents(expr.span);
-                        output.push((trim_quotes(contents).to_vec(), expr.span));
+                    for item in list {
+                        match item {
+                            ListItem::Item(expr) => {
+                                let contents = working_set.get_span_contents(expr.span);
+                                output.push((trim_quotes(contents).to_vec(), expr.span));
+                            }
+                            ListItem::Spread(_, spread) => {
+                                working_set.error(ParseError::WrongImportPattern(
+                                    "cannot spread in an import pattern".into(),
+                                    spread.span,
+                                ))
+                            }
+                        }
                     }
 
                     import_pattern
@@ -2872,12 +3530,12 @@ pub fn parse_import_pattern(working_set: &mut StateWorkingSet, spans: &[Span]) -
                         .push(ImportPatternMember::List { names: output });
                 } else {
                     working_set.error(ParseError::ExportNotFound(result.span));
-                    return Expression {
-                        expr: Expr::ImportPattern(import_pattern),
-                        span: span(spans),
-                        ty: Type::List(Box::new(Type::String)),
-                        custom_completion: None,
-                    };
+                    return Expression::new(
+                        working_set,
+                        Expr::ImportPattern(Box::new(import_pattern)),
+                        Span::concat(spans),
+                        Type::List(Box::new(Type::String)),
+                    );
                 }
 
                 leaf_member_span = Some(*tail_span);
@@ -2892,21 +3550,26 @@ pub fn parse_import_pattern(working_set: &mut StateWorkingSet, spans: &[Span]) -
         }
     }
 
-    Expression {
-        expr: Expr::ImportPattern(import_pattern),
-        span: span(&spans[1..]),
-        ty: Type::List(Box::new(Type::String)),
-        custom_completion: None,
-    }
+    Expression::new(
+        working_set,
+        Expr::ImportPattern(Box::new(import_pattern)),
+        Span::concat(&spans[1..]),
+        Type::List(Box::new(Type::String)),
+    )
 }
 
+/// Parse `spans[spans_idx..]` into a variable, with optional type annotation.
+/// If the name of the variable ends with a colon (no space in-between allowed), then a type annotation
+/// can appear after the variable, in which case the colon is stripped from the name of the variable.
+/// `spans_idx` is updated to point to the last span that has been parsed.
 pub fn parse_var_with_opt_type(
     working_set: &mut StateWorkingSet,
     spans: &[Span],
     spans_idx: &mut usize,
     mutable: bool,
 ) -> (Expression, Option<Type>) {
-    let bytes = working_set.get_span_contents(spans[*spans_idx]).to_vec();
+    let name_span = spans[*spans_idx];
+    let bytes = working_set.get_span_contents(name_span).to_vec();
 
     if bytes.contains(&b' ')
         || bytes.contains(&b'"')
@@ -2914,71 +3577,59 @@ pub fn parse_var_with_opt_type(
         || bytes.contains(&b'`')
     {
         working_set.error(ParseError::VariableNotValid(spans[*spans_idx]));
-        return (garbage(spans[*spans_idx]), None);
+        return (garbage(working_set, spans[*spans_idx]), None);
     }
 
     if bytes.ends_with(b":") {
+        let name_span = Span::new(name_span.start, name_span.end - 1);
+        let var_name = bytes[0..(bytes.len() - 1)].to_vec();
+
         // We end with colon, so the next span should be the type
         if *spans_idx + 1 < spans.len() {
-            let span_beginning = *spans_idx;
             *spans_idx += 1;
             // signature like record<a: int b: int> is broken into multiple spans due to
             // whitespaces. Collect the rest into one span and work on it
-            let full_span = span(&spans[*spans_idx..]);
+            let full_span = Span::concat(&spans[*spans_idx..]);
             let type_bytes = working_set.get_span_contents(full_span).to_vec();
 
             let (tokens, parse_error) =
-                lex_signature(&type_bytes, full_span.start, &[b','], &[], true);
+                lex_signature(&type_bytes, full_span.start, &[], &[b','], true);
 
             if let Some(parse_error) = parse_error {
-                working_set.parse_errors.push(parse_error);
+                working_set.error(parse_error);
             }
 
             let ty = parse_type(working_set, &type_bytes, tokens[0].span);
-            *spans_idx += spans.len() - *spans_idx - 1;
-
-            let var_name = bytes[0..(bytes.len() - 1)].to_vec();
+            *spans_idx = spans.len() - 1;
 
             if !is_variable(&var_name) {
                 working_set.error(ParseError::Expected(
                     "valid variable name",
                     spans[*spans_idx - 1],
                 ));
-                return (garbage(spans[*spans_idx - 1]), None);
+                return (garbage(working_set, spans[*spans_idx - 1]), None);
             }
 
             let id = working_set.add_variable(var_name, spans[*spans_idx - 1], ty.clone(), mutable);
 
             (
-                Expression {
-                    expr: Expr::VarDecl(id),
-                    span: span(&spans[span_beginning..*spans_idx + 1]),
-                    ty: ty.clone(),
-                    custom_completion: None,
-                },
+                Expression::new(working_set, Expr::VarDecl(id), name_span, ty.clone()),
                 Some(ty),
             )
         } else {
-            let var_name = bytes[0..(bytes.len() - 1)].to_vec();
-
             if !is_variable(&var_name) {
                 working_set.error(ParseError::Expected(
                     "valid variable name",
                     spans[*spans_idx],
                 ));
-                return (garbage(spans[*spans_idx]), None);
+                return (garbage(working_set, spans[*spans_idx]), None);
             }
 
             let id = working_set.add_variable(var_name, spans[*spans_idx], Type::Any, mutable);
 
             working_set.error(ParseError::MissingType(spans[*spans_idx]));
             (
-                Expression {
-                    expr: Expr::VarDecl(id),
-                    span: spans[*spans_idx],
-                    ty: Type::Any,
-                    custom_completion: None,
-                },
+                Expression::new(working_set, Expr::VarDecl(id), spans[*spans_idx], Type::Any),
                 None,
             )
         }
@@ -2990,23 +3641,18 @@ pub fn parse_var_with_opt_type(
                 "valid variable name",
                 spans[*spans_idx],
             ));
-            return (garbage(spans[*spans_idx]), None);
+            return (garbage(working_set, spans[*spans_idx]), None);
         }
 
         let id = working_set.add_variable(
             var_name,
-            span(&spans[*spans_idx..*spans_idx + 1]),
+            Span::concat(&spans[*spans_idx..*spans_idx + 1]),
             Type::Any,
             mutable,
         );
 
         (
-            Expression {
-                expr: Expr::VarDecl(id),
-                span: span(&spans[*spans_idx..*spans_idx + 1]),
-                ty: Type::Any,
-                custom_completion: None,
-            },
+            Expression::new(working_set, Expr::VarDecl(id), spans[*spans_idx], Type::Any),
             None,
         )
     }
@@ -3043,7 +3689,7 @@ pub fn parse_input_output_types(
     working_set: &mut StateWorkingSet,
     spans: &[Span],
 ) -> Vec<(Type, Type)> {
-    let mut full_span = span(spans);
+    let mut full_span = Span::concat(spans);
 
     let mut bytes = working_set.get_span_contents(full_span);
 
@@ -3057,10 +3703,11 @@ pub fn parse_input_output_types(
         full_span.end -= 1;
     }
 
-    let (tokens, parse_error) = lex_signature(bytes, full_span.start, &[b','], &[], true);
+    let (tokens, parse_error) =
+        lex_signature(bytes, full_span.start, &[b'\n', b'\r', b','], &[], true);
 
     if let Some(parse_error) = parse_error {
-        working_set.parse_errors.push(parse_error);
+        working_set.error(parse_error);
     }
 
     let mut output = vec![];
@@ -3105,44 +3752,107 @@ pub fn parse_input_output_types(
 }
 
 pub fn parse_full_signature(working_set: &mut StateWorkingSet, spans: &[Span]) -> Expression {
-    let arg_signature = working_set.get_span_contents(spans[0]);
-
-    if arg_signature.ends_with(b":") {
-        let mut arg_signature =
-            parse_signature(working_set, Span::new(spans[0].start, spans[0].end - 1));
-
-        let input_output_types = parse_input_output_types(working_set, &spans[1..]);
-
-        if let Expression {
-            expr: Expr::Signature(sig),
-            span: expr_span,
-            ..
-        } = &mut arg_signature
-        {
-            sig.input_output_types = input_output_types;
-            expr_span.end = span(&spans[1..]).end;
+    match spans.len() {
+        // This case should never happen. It corresponds to declarations like `def foo {}`,
+        // which should throw a 'Missing required positional argument.' before getting to this point
+        0 => {
+            working_set.error(ParseError::InternalError(
+                "failed to catch missing positional arguments".to_string(),
+                Span::concat(spans),
+            ));
+            garbage(working_set, Span::concat(spans))
         }
-        arg_signature
-    } else {
-        parse_signature(working_set, spans[0])
+
+        // e.g. `[ b"[foo: string]" ]`
+        1 => parse_signature(working_set, spans[0]),
+
+        // This case is needed to distinguish between e.g.
+        // `[ b"[]", b"{ true }" ]` vs `[ b"[]:", b"int" ]`
+        2 if working_set.get_span_contents(spans[1]).starts_with(b"{") => {
+            parse_signature(working_set, spans[0])
+        }
+
+        // This should handle every other case, e.g.
+        // `[ b"[]:", b"int" ]`
+        // `[ b"[]", b":", b"int" ]`
+        // `[ b"[]", b":", b"int", b"->", b"bool" ]`
+        _ => {
+            let (mut arg_signature, input_output_types_pos) =
+                if working_set.get_span_contents(spans[0]).ends_with(b":") {
+                    (
+                        parse_signature(working_set, Span::new(spans[0].start, spans[0].end - 1)),
+                        1,
+                    )
+                } else if working_set.get_span_contents(spans[1]) == b":" {
+                    (parse_signature(working_set, spans[0]), 2)
+                } else {
+                    // This should be an error case, but we call parse_signature anyway
+                    // so it can handle the various possible errors
+                    // e.g. `[ b"[]", b"int" ]` or `[
+                    working_set.error(ParseError::Expected(
+                        "colon (:) before type signature",
+                        Span::concat(&spans[1..]),
+                    ));
+                    // (garbage(working_set, Span::concat(spans)), 1)
+
+                    (parse_signature(working_set, spans[0]), 1)
+                };
+
+            let input_output_types =
+                parse_input_output_types(working_set, &spans[input_output_types_pos..]);
+
+            if let Expression {
+                expr: Expr::Signature(sig),
+                span: expr_span,
+                ..
+            } = &mut arg_signature
+            {
+                sig.input_output_types = input_output_types;
+                expr_span.end = Span::concat(&spans[input_output_types_pos..]).end;
+            }
+            arg_signature
+        }
     }
 }
 
 pub fn parse_row_condition(working_set: &mut StateWorkingSet, spans: &[Span]) -> Expression {
-    let var_id = working_set.add_variable(b"$it".to_vec(), span(spans), Type::Any, false);
+    let pos = spans.first().map(|s| s.start).unwrap_or(0);
+    let var_id = working_set.add_variable(b"$it".to_vec(), Span::new(pos, pos), Type::Any, false);
     let expression = parse_math_expression(working_set, spans, Some(var_id));
-    let span = span(spans);
+    let span = Span::concat(spans);
 
     let block_id = match expression.expr {
         Expr::Block(block_id) => block_id,
         Expr::Closure(block_id) => block_id,
+        Expr::FullCellPath(ref box_fcp) if box_fcp.head.as_var().is_some_and(|id| id != var_id) => {
+            let mut expression = expression;
+            expression.ty = Type::Any;
+            return expression;
+        }
+        Expr::Var(arg_var_id) if arg_var_id != var_id => {
+            let mut expression = expression;
+            expression.ty = Type::Any;
+            return expression;
+        }
         _ => {
-            // We have an expression, so let's convert this into a block.
+            // We have an expression, check that it's compatible with bool
+            if !type_compatible(&Type::Bool, &expression.ty) {
+                working_set.error(ParseError::TypeMismatch(
+                    Type::Bool,
+                    expression.ty.clone(),
+                    expression.span,
+                ));
+                return Expression::garbage(working_set, expression.span);
+            }
+
+            // Convert this expression into a block.
             let mut block = Block::new();
             let mut pipeline = Pipeline::new();
-            pipeline
-                .elements
-                .push(PipelineElement::Expression(None, expression));
+            pipeline.elements.push(PipelineElement {
+                pipe: None,
+                expr: expression,
+                redirection: None,
+            });
 
             block.pipelines.push(pipeline);
 
@@ -3152,18 +3862,16 @@ pub fn parse_row_condition(working_set: &mut StateWorkingSet, spans: &[Span]) ->
                 shape: SyntaxShape::Any,
                 var_id: Some(var_id),
                 default_value: None,
+                completion: None,
             });
 
-            working_set.add_block(block)
+            compile_block(working_set, &mut block);
+
+            working_set.add_block(Arc::new(block))
         }
     };
 
-    Expression {
-        ty: Type::Bool,
-        span,
-        expr: Expr::RowCondition(block_id),
-        custom_completion: None,
-    }
+    Expression::new(working_set, Expr::RowCondition(block_id), span, Type::Bool)
 }
 
 pub fn parse_signature(working_set: &mut StateWorkingSet, span: Span) -> Expression {
@@ -3181,7 +3889,7 @@ pub fn parse_signature(working_set: &mut StateWorkingSet, span: Span) -> Express
         start += 1;
     } else {
         working_set.error(ParseError::Expected("[ or (", Span::new(start, start + 1)));
-        return garbage(span);
+        return garbage(working_set, span);
     }
 
     if (has_paren && bytes.ends_with(b")")) || (!has_paren && bytes.ends_with(b"]")) {
@@ -3192,21 +3900,16 @@ pub fn parse_signature(working_set: &mut StateWorkingSet, span: Span) -> Express
 
     let sig = parse_signature_helper(working_set, Span::new(start, end));
 
-    Expression {
-        expr: Expr::Signature(sig),
-        span,
-        ty: Type::Signature,
-        custom_completion: None,
-    }
+    Expression::new(working_set, Expr::Signature(sig), span, Type::Any)
 }
 
 pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> Box<Signature> {
-    #[allow(clippy::enum_variant_names)]
     enum ParseMode {
-        ArgMode,
-        AfterCommaArgMode,
-        TypeMode,
-        DefaultValueMode,
+        Arg,
+        AfterCommaArg,
+        Type,
+        AfterType,
+        DefaultValue,
     }
 
     #[derive(Debug)]
@@ -3237,12 +3940,14 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
     }
 
     let mut args: Vec<Arg> = vec![];
-    let mut parse_mode = ParseMode::ArgMode;
+    let mut parse_mode = ParseMode::Arg;
 
-    for token in &output {
+    for (index, token) in output.iter().enumerate() {
+        let last_token = index == output.len() - 1;
+
         match token {
             Token {
-                contents: crate::TokenContents::Item,
+                contents: crate::TokenContents::Item | crate::TokenContents::AssignmentOperator,
                 span,
             } => {
                 let span = *span;
@@ -3251,13 +3956,15 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                 // The : symbol separates types
                 if contents == b":" {
                     match parse_mode {
-                        ParseMode::ArgMode => {
-                            parse_mode = ParseMode::TypeMode;
+                        ParseMode::Arg if last_token => working_set
+                            .error(ParseError::Expected("type", Span::new(span.end, span.end))),
+                        ParseMode::Arg => {
+                            parse_mode = ParseMode::Type;
                         }
-                        ParseMode::AfterCommaArgMode => {
+                        ParseMode::AfterCommaArg | ParseMode::AfterType => {
                             working_set.error(ParseError::Expected("parameter or flag", span));
                         }
-                        ParseMode::TypeMode | ParseMode::DefaultValueMode => {
+                        ParseMode::Type | ParseMode::DefaultValue => {
                             // We're seeing two types for the same thing for some reason, error
                             working_set.error(ParseError::Expected("type", span));
                         }
@@ -3266,13 +3973,19 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                 // The = symbol separates a variable from its default value
                 else if contents == b"=" {
                     match parse_mode {
-                        ParseMode::TypeMode | ParseMode::ArgMode => {
-                            parse_mode = ParseMode::DefaultValueMode;
+                        ParseMode::Arg | ParseMode::AfterType if last_token => working_set.error(
+                            ParseError::Expected("default value", Span::new(span.end, span.end)),
+                        ),
+                        ParseMode::Arg | ParseMode::AfterType => {
+                            parse_mode = ParseMode::DefaultValue;
                         }
-                        ParseMode::AfterCommaArgMode => {
+                        ParseMode::Type => {
+                            working_set.error(ParseError::Expected("type", span));
+                        }
+                        ParseMode::AfterCommaArg => {
                             working_set.error(ParseError::Expected("parameter or flag", span));
                         }
-                        ParseMode::DefaultValueMode => {
+                        ParseMode::DefaultValue => {
                             // We're seeing two default values for some reason, error
                             working_set.error(ParseError::Expected("default value", span));
                         }
@@ -3281,35 +3994,36 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                 // The , symbol separates params only
                 else if contents == b"," {
                     match parse_mode {
-                        ParseMode::ArgMode => parse_mode = ParseMode::AfterCommaArgMode,
-                        ParseMode::AfterCommaArgMode => {
+                        ParseMode::Arg | ParseMode::AfterType => {
+                            parse_mode = ParseMode::AfterCommaArg
+                        }
+                        ParseMode::AfterCommaArg => {
                             working_set.error(ParseError::Expected("parameter or flag", span));
                         }
-                        ParseMode::TypeMode => {
+                        ParseMode::Type => {
                             working_set.error(ParseError::Expected("type", span));
                         }
-                        ParseMode::DefaultValueMode => {
+                        ParseMode::DefaultValue => {
                             working_set.error(ParseError::Expected("default value", span));
                         }
                     }
                 } else {
                     match parse_mode {
-                        ParseMode::ArgMode | ParseMode::AfterCommaArgMode => {
+                        ParseMode::Arg | ParseMode::AfterCommaArg | ParseMode::AfterType => {
                             // Long flag with optional short form following with no whitespace, e.g. --output, --age(-a)
                             if contents.starts_with(b"--") && contents.len() > 2 {
                                 // Split the long flag from the short flag with the ( character as delimiter.
                                 // The trailing ) is removed further down.
-                                let flags: Vec<_> =
-                                    contents.split(|x| x == &b'(').map(|x| x.to_vec()).collect();
+                                let flags: Vec<_> = contents.split(|x| x == &b'(').collect();
 
                                 let long = String::from_utf8_lossy(&flags[0][2..]).to_string();
                                 let mut variable_name = flags[0][2..].to_vec();
                                 // Replace the '-' in a variable name with '_'
-                                (0..variable_name.len()).for_each(|idx| {
-                                    if variable_name[idx] == b'-' {
-                                        variable_name[idx] = b'_';
+                                for byte in variable_name.iter_mut() {
+                                    if *byte == b'-' {
+                                        *byte = b'_';
                                     }
-                                });
+                                }
 
                                 if !is_variable(&variable_name) {
                                     working_set.error(ParseError::Expected(
@@ -3332,6 +4046,7 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                                             required: false,
                                             var_id: Some(var_id),
                                             default_value: None,
+                                            completion: None,
                                         },
                                         type_annotated: false,
                                     });
@@ -3360,28 +4075,6 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                                     let short_flag =
                                         String::from_utf8_lossy(short_flag).to_string();
                                     let chars: Vec<char> = short_flag.chars().collect();
-                                    let long = String::from_utf8_lossy(&flags[0][2..]).to_string();
-                                    let mut variable_name = flags[0][2..].to_vec();
-
-                                    (0..variable_name.len()).for_each(|idx| {
-                                        if variable_name[idx] == b'-' {
-                                            variable_name[idx] = b'_';
-                                        }
-                                    });
-
-                                    if !is_variable(&variable_name) {
-                                        working_set.error(ParseError::Expected(
-                                            "valid variable name for this short flag",
-                                            span,
-                                        ))
-                                    }
-
-                                    let var_id = working_set.add_variable(
-                                        variable_name,
-                                        span,
-                                        Type::Any,
-                                        false,
-                                    );
 
                                     if chars.len() == 1 {
                                         args.push(Arg::Flag {
@@ -3393,6 +4086,7 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                                                 required: false,
                                                 var_id: Some(var_id),
                                                 default_value: None,
+                                                completion: None,
                                             },
                                             type_annotated: false,
                                         });
@@ -3400,7 +4094,7 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                                         working_set.error(ParseError::Expected("short flag", span));
                                     }
                                 }
-                                parse_mode = ParseMode::ArgMode;
+                                parse_mode = ParseMode::Arg;
                             }
                             // Mandatory short flag, e.g. -e (must be one character)
                             else if contents.starts_with(b"-") && contents.len() > 1 {
@@ -3412,7 +4106,7 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                                     working_set.error(ParseError::Expected("short flag", span));
                                 }
 
-                                let mut encoded_var_name = vec![0u8; 4];
+                                let mut encoded_var_name = [0u8; 4];
                                 let len = chars[0].encode_utf8(&mut encoded_var_name).len();
                                 let variable_name = encoded_var_name[0..len].to_vec();
 
@@ -3435,19 +4129,19 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                                         required: false,
                                         var_id: Some(var_id),
                                         default_value: None,
+                                        completion: None,
                                     },
                                     type_annotated: false,
                                 });
-                                parse_mode = ParseMode::ArgMode;
+                                parse_mode = ParseMode::Arg;
                             }
                             // Short flag alias for long flag, e.g. --b (-a)
                             // This is the same as the short flag in --b(-a)
-                            else if contents.starts_with(b"(-") {
-                                if matches!(parse_mode, ParseMode::AfterCommaArgMode) {
+                            else if let Some(short_flag) = contents.strip_prefix(b"(-") {
+                                if let ParseMode::AfterCommaArg = parse_mode {
                                     working_set
                                         .error(ParseError::Expected("parameter or flag", span));
                                 }
-                                let short_flag = &contents[2..];
 
                                 let short_flag = if !short_flag.ends_with(b")") {
                                     working_set.error(ParseError::Expected("short flag", span));
@@ -3481,19 +4175,22 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                                 }
                             }
                             // Positional arg, optional
-                            else if contents.ends_with(b"?") {
-                                let contents: Vec<_> = contents[..(contents.len() - 1)].into();
-                                let name = String::from_utf8_lossy(&contents).to_string();
+                            else if let Some(optional_param) = contents.strip_suffix(b"?") {
+                                let name = String::from_utf8_lossy(optional_param).to_string();
 
-                                if !is_variable(&contents) {
+                                if !is_variable(optional_param) {
                                     working_set.error(ParseError::Expected(
                                         "valid variable name for this optional parameter",
                                         span,
                                     ))
                                 }
 
-                                let var_id =
-                                    working_set.add_variable(contents, span, Type::Any, false);
+                                let var_id = working_set.add_variable(
+                                    optional_param.to_vec(),
+                                    span,
+                                    Type::Any,
+                                    false,
+                                );
 
                                 args.push(Arg::Positional {
                                     arg: PositionalArg {
@@ -3502,11 +4199,12 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                                         shape: SyntaxShape::Any,
                                         var_id: Some(var_id),
                                         default_value: None,
+                                        completion: None,
                                     },
                                     required: false,
                                     type_annotated: false,
                                 });
-                                parse_mode = ParseMode::ArgMode;
+                                parse_mode = ParseMode::Arg;
                             }
                             // Rest param
                             else if let Some(contents) = contents.strip_prefix(b"...") {
@@ -3529,8 +4227,9 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                                     shape: SyntaxShape::Any,
                                     var_id: Some(var_id),
                                     default_value: None,
+                                    completion: None,
                                 }));
-                                parse_mode = ParseMode::ArgMode;
+                                parse_mode = ParseMode::Arg;
                             }
                             // Normal param
                             else {
@@ -3555,40 +4254,84 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                                         shape: SyntaxShape::Any,
                                         var_id: Some(var_id),
                                         default_value: None,
+                                        completion: None,
                                     },
                                     required: true,
                                     type_annotated: false,
                                 });
-                                parse_mode = ParseMode::ArgMode;
+                                parse_mode = ParseMode::Arg;
                             }
                         }
-                        ParseMode::TypeMode => {
+                        ParseMode::Type => {
                             if let Some(last) = args.last_mut() {
-                                let syntax_shape = parse_shape_name(
-                                    working_set,
-                                    &contents,
-                                    span,
-                                    ShapeDescriptorUse::Argument,
-                                );
+                                let (syntax_shape, completer) = if contents.contains(&b'@') {
+                                    let mut split = contents.splitn(2, |b| b == &b'@');
+
+                                    let shape_name = split
+                                        .next()
+                                        .expect("If `bytes` contains `@` splitn returns 2 slices");
+                                    let shape_span =
+                                        Span::new(span.start, span.start + shape_name.len());
+                                    let cmd_span =
+                                        Span::new(span.start + shape_name.len() + 1, span.end);
+                                    let cmd_name = split
+                                        .next()
+                                        .expect("If `bytes` contains `@` splitn returns 2 slices");
+                                    (
+                                        parse_shape_name(working_set, shape_name, shape_span),
+                                        parse_completer(working_set, cmd_name, cmd_span),
+                                    )
+                                } else {
+                                    (parse_shape_name(working_set, &contents, span), None)
+                                };
                                 //TODO check if we're replacing a custom parameter already
                                 match last {
                                     Arg::Positional {
-                                        arg: PositionalArg { shape, var_id, .. },
+                                        arg:
+                                            PositionalArg {
+                                                shape,
+                                                var_id,
+                                                completion,
+                                                ..
+                                            },
                                         required: _,
                                         type_annotated,
                                     } => {
-                                        working_set.set_variable_type(var_id.expect("internal error: all custom parameters must have var_ids"), syntax_shape.to_type());
+                                        working_set.set_variable_type(
+                                            var_id.expect(
+                                                "internal error: all custom parameters must have \
+                                                 var_ids",
+                                            ),
+                                            syntax_shape.to_type(),
+                                        );
+                                        *completion = completer;
                                         *shape = syntax_shape;
                                         *type_annotated = true;
                                     }
                                     Arg::RestPositional(PositionalArg {
-                                        shape, var_id, ..
+                                        shape,
+                                        var_id,
+                                        completion,
+                                        ..
                                     }) => {
-                                        working_set.set_variable_type(var_id.expect("internal error: all custom parameters must have var_ids"), Type::List(Box::new(syntax_shape.to_type())));
+                                        working_set.set_variable_type(
+                                            var_id.expect(
+                                                "internal error: all custom parameters must have \
+                                                 var_ids",
+                                            ),
+                                            Type::List(Box::new(syntax_shape.to_type())),
+                                        );
+                                        *completion = completer;
                                         *shape = syntax_shape;
                                     }
                                     Arg::Flag {
-                                        flag: Flag { arg, var_id, .. },
+                                        flag:
+                                            Flag {
+                                                arg,
+                                                var_id,
+                                                completion,
+                                                ..
+                                            },
                                         type_annotated,
                                     } => {
                                         working_set.set_variable_type(var_id.expect("internal error: all custom parameters must have var_ids"), syntax_shape.to_type());
@@ -3599,14 +4342,15 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                                                 span,
                                             ));
                                         }
+                                        *completion = completer;
                                         *arg = Some(syntax_shape);
                                         *type_annotated = true;
                                     }
                                 }
                             }
-                            parse_mode = ParseMode::ArgMode;
+                            parse_mode = ParseMode::AfterType;
                         }
-                        ParseMode::DefaultValueMode => {
+                        ParseMode::DefaultValue => {
                             if let Some(last) = args.last_mut() {
                                 let expression = parse_value(working_set, span, &SyntaxShape::Any);
 
@@ -3716,8 +4460,8 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                                                             "Default value is the wrong type"
                                                                 .into(),
                                                             format!(
-                                                            "expected default value to be `{t}`"
-                                                                ),
+                                                                "expected default value to be `{t}`"
+                                                            ),
                                                             expression_span,
                                                         ),
                                                     )
@@ -3727,7 +4471,7 @@ pub fn parse_signature_helper(working_set: &mut StateWorkingSet, span: Span) -> 
                                     }
                                 }
                             }
-                            parse_mode = ParseMode::ArgMode;
+                            parse_mode = ParseMode::Arg;
                         }
                     }
                 }
@@ -3838,7 +4582,7 @@ pub fn parse_list_expression(
         working_set.error(err)
     }
 
-    let (mut output, err) = lite_parse(&output);
+    let (mut output, err) = lite_parse(&output, working_set);
     if let Some(err) = err {
         working_set.error(err)
     }
@@ -3848,78 +4592,94 @@ pub fn parse_list_expression(
     let mut contained_type: Option<Type> = None;
 
     if !output.block.is_empty() {
-        for arg in output.block.remove(0).commands {
+        for mut command in output.block.remove(0).commands {
             let mut spans_idx = 0;
 
-            if let LiteElement::Command(_, mut command) = arg {
-                while spans_idx < command.parts.len() {
-                    let curr_span = command.parts[spans_idx];
-                    let curr_tok = working_set.get_span_contents(curr_span);
-                    let (arg, ty) = if curr_tok.starts_with(b"...")
-                        && curr_tok.len() > 3
-                        && (curr_tok[3] == b'$' || curr_tok[3] == b'[' || curr_tok[3] == b'(')
-                    {
-                        // Parse the spread operator
-                        // Remove "..." before parsing argument to spread operator
-                        command.parts[spans_idx] = Span::new(curr_span.start + 3, curr_span.end);
-                        let spread_arg = parse_multispan_value(
-                            working_set,
-                            &command.parts,
-                            &mut spans_idx,
-                            &SyntaxShape::List(Box::new(element_shape.clone())),
-                        );
-                        let elem_ty = match &spread_arg.ty {
-                            Type::List(elem_ty) => *elem_ty.clone(),
-                            _ => Type::Any,
-                        };
-                        let span = Span::new(curr_span.start, spread_arg.span.end);
-                        let spread_expr = Expression {
-                            expr: Expr::Spread(Box::new(spread_arg)),
-                            span,
-                            ty: elem_ty.clone(),
-                            custom_completion: None,
-                        };
-                        (spread_expr, elem_ty)
-                    } else {
-                        let arg = parse_multispan_value(
-                            working_set,
-                            &command.parts,
-                            &mut spans_idx,
-                            element_shape,
-                        );
-                        let ty = arg.ty.clone();
-                        (arg, ty)
+            while spans_idx < command.parts.len() {
+                let curr_span = command.parts[spans_idx];
+                let curr_tok = working_set.get_span_contents(curr_span);
+                let (arg, ty) = if curr_tok.starts_with(b"...")
+                    && curr_tok.len() > 3
+                    && (curr_tok[3] == b'$' || curr_tok[3] == b'[' || curr_tok[3] == b'(')
+                {
+                    // Parse the spread operator
+                    // Remove "..." before parsing argument to spread operator
+                    command.parts[spans_idx] = Span::new(curr_span.start + 3, curr_span.end);
+                    let spread_arg = parse_multispan_value(
+                        working_set,
+                        &command.parts,
+                        &mut spans_idx,
+                        &SyntaxShape::List(Box::new(element_shape.clone())),
+                    );
+                    let elem_ty = match &spread_arg.ty {
+                        Type::List(elem_ty) => *elem_ty.clone(),
+                        _ => Type::Any,
                     };
+                    let span = Span::new(curr_span.start, curr_span.start + 3);
+                    (ListItem::Spread(span, spread_arg), elem_ty)
+                } else {
+                    let arg = parse_multispan_value(
+                        working_set,
+                        &command.parts,
+                        &mut spans_idx,
+                        element_shape,
+                    );
+                    let ty = arg.ty.clone();
+                    (ListItem::Item(arg), ty)
+                };
 
-                    if let Some(ref ctype) = contained_type {
-                        if *ctype != ty {
-                            contained_type = Some(Type::Any);
-                        }
-                    } else {
-                        contained_type = Some(ty);
-                    }
+                contained_type = match contained_type {
+                    Some(ctype) => Some(ctype.widen(ty)),
+                    None => Some(ty),
+                };
 
-                    args.push(arg);
+                args.push(arg);
 
-                    spans_idx += 1;
-                }
+                spans_idx += 1;
             }
         }
     }
 
-    Expression {
-        expr: Expr::List(args),
+    Expression::new(
+        working_set,
+        Expr::List(args),
         span,
-        ty: Type::List(Box::new(if let Some(ty) = contained_type {
+        Type::List(Box::new(if let Some(ty) = contained_type {
             ty
         } else {
             Type::Any
         })),
-        custom_completion: None,
-    }
+    )
 }
 
-fn parse_table_expression(working_set: &mut StateWorkingSet, span: Span) -> Expression {
+fn parse_table_row(
+    working_set: &mut StateWorkingSet,
+    span: Span,
+) -> Result<(Vec<Expression>, Span), Span> {
+    let list = parse_list_expression(working_set, span, &SyntaxShape::Any);
+    let Expression {
+        expr: Expr::List(list),
+        span,
+        ..
+    } = list
+    else {
+        unreachable!("the item must be a list")
+    };
+
+    list.into_iter()
+        .map(|item| match item {
+            ListItem::Item(expr) => Ok(expr),
+            ListItem::Spread(_, spread) => Err(spread.span),
+        })
+        .collect::<Result<_, _>>()
+        .map(|exprs| (exprs, span))
+}
+
+fn parse_table_expression(
+    working_set: &mut StateWorkingSet,
+    span: Span,
+    list_element_shape: &SyntaxShape,
+) -> Expression {
     let bytes = working_set.get_span_contents(span);
     let inner_span = {
         let start = if bytes.starts_with(b"[") {
@@ -3948,94 +4708,98 @@ fn parse_table_expression(working_set: &mut StateWorkingSet, span: Span) -> Expr
     // Check that we have all arguments first, before trying to parse the first
     // in order to avoid exponential parsing time
     let [first, second, rest @ ..] = &tokens[..] else {
-        return parse_list_expression(working_set, span, &SyntaxShape::Any);
+        return parse_list_expression(working_set, span, list_element_shape);
     };
     if !working_set.get_span_contents(first.span).starts_with(b"[")
         || second.contents != TokenContents::Semicolon
         || rest.is_empty()
     {
-        return parse_list_expression(working_set, span, &SyntaxShape::Any);
+        return parse_list_expression(working_set, span, list_element_shape);
     };
-    let head = parse_list_expression(working_set, first.span, &SyntaxShape::Any);
-    let head = {
-        let Expression {
-            expr: Expr::List(vals),
-            ..
-        } = head
-        else {
-            unreachable!("head must be a list by now")
-        };
-
-        vals
-    };
+    let head = parse_table_row(working_set, first.span);
 
     let errors = working_set.parse_errors.len();
 
-    let rows = rest
-        .iter()
-        .fold(Vec::with_capacity(rest.len()), |mut acc, it| {
-            use std::cmp::Ordering;
-            let text = working_set.get_span_contents(it.span).to_vec();
-            match text.as_slice() {
-                b"," => acc,
-                _ if !&text.starts_with(b"[") => {
-                    let err = ParseError::LabeledErrorWithHelp {
-                        error: String::from("Table item not list"),
-                        label: String::from("not a list"),
-                        span: it.span,
-                        help: String::from("All table items must be lists"),
-                    };
-                    working_set.error(err);
-                    acc
-                }
-                _ => {
-                    let ls = parse_list_expression(working_set, it.span, &SyntaxShape::Any);
-                    let Expression {
-                        expr: Expr::List(item),
-                        span,
-                        ..
-                    } = ls
-                    else {
-                        unreachable!("the item must be a list")
-                    };
+    let (head, rows) = match head {
+        Ok((head, _)) => {
+            let rows = rest
+                .iter()
+                .filter_map(|it| {
+                    use std::cmp::Ordering;
 
-                    match item.len().cmp(&head.len()) {
-                        Ordering::Less => {
-                            let err = ParseError::MissingColumns(head.len(), span);
-                            working_set.error(err);
-                        }
-                        Ordering::Greater => {
-                            let span = {
-                                let start = item[head.len()].span.start;
-                                let end = span.end;
-                                Span::new(start, end)
+                    match working_set.get_span_contents(it.span) {
+                        b"," => None,
+                        text if !text.starts_with(b"[") => {
+                            let err = ParseError::LabeledErrorWithHelp {
+                                error: String::from("Table item not list"),
+                                label: String::from("not a list"),
+                                span: it.span,
+                                help: String::from("All table items must be lists"),
                             };
-                            let err = ParseError::ExtraColumns(head.len(), span);
                             working_set.error(err);
+                            None
                         }
-                        Ordering::Equal => {}
+                        _ => match parse_table_row(working_set, it.span) {
+                            Ok((list, span)) => {
+                                match list.len().cmp(&head.len()) {
+                                    Ordering::Less => {
+                                        let err = ParseError::MissingColumns(head.len(), span);
+                                        working_set.error(err);
+                                    }
+                                    Ordering::Greater => {
+                                        let span = {
+                                            let start = list[head.len()].span.start;
+                                            let end = span.end;
+                                            Span::new(start, end)
+                                        };
+                                        let err = ParseError::ExtraColumns(head.len(), span);
+                                        working_set.error(err);
+                                    }
+                                    Ordering::Equal => {}
+                                }
+                                Some(list)
+                            }
+                            Err(span) => {
+                                let err = ParseError::LabeledError(
+                                    String::from("Cannot spread in a table row"),
+                                    String::from("invalid spread here"),
+                                    span,
+                                );
+                                working_set.error(err);
+                                None
+                            }
+                        },
                     }
+                })
+                .collect();
 
-                    acc.push(item);
-                    acc
-                }
-            }
-        });
+            (head, rows)
+        }
+        Err(span) => {
+            let err = ParseError::LabeledError(
+                String::from("Cannot spread in a table row"),
+                String::from("invalid spread here"),
+                span,
+            );
+            working_set.error(err);
+            (Vec::new(), Vec::new())
+        }
+    };
 
     let ty = if working_set.parse_errors.len() == errors {
         let (ty, errs) = table_type(&head, &rows);
         working_set.parse_errors.extend(errs);
         ty
     } else {
-        Type::Table(vec![])
+        Type::table()
     };
 
-    Expression {
-        expr: Expr::Table(head, rows),
-        span,
-        ty,
-        custom_completion: None,
-    }
+    let table = Table {
+        columns: head.into(),
+        rows: rows.into_iter().map(Into::into).collect(),
+    };
+
+    Expression::new(working_set, Expr::Table(table), span, ty)
 }
 
 fn table_type(head: &[Expression], rows: &[Vec<Expression>]) -> (Type, Vec<ParseError>) {
@@ -4044,13 +4808,7 @@ fn table_type(head: &[Expression], rows: &[Vec<Expression>]) -> (Type, Vec<Parse
     let mut mk_ty = || -> Type {
         rows.iter_mut()
             .map(|row| row.pop().map(|x| x.ty).unwrap_or_default())
-            .reduce(|acc, ty| -> Type {
-                if type_compatible(&acc, &ty) {
-                    ty
-                } else {
-                    Type::Any
-                }
-            })
+            .reduce(|acc, ty| -> Type { acc.widen(ty) })
             .unwrap_or_default()
     };
 
@@ -4064,12 +4822,13 @@ fn table_type(head: &[Expression], rows: &[Vec<Expression>]) -> (Type, Vec<Parse
     let mut ty = head
         .iter()
         .rev()
-        .map(|expr| {
-            if let Some(str) = expr.as_string() {
-                str
-            } else {
+        // Include only known column names in type
+        .filter_map(|expr| {
+            if !Type::String.is_subtype_of(&expr.ty) {
                 errors.push(mk_error(expr.span));
-                String::from("{ column }")
+                None
+            } else {
+                expr.as_string()
             }
         })
         .map(|title| (title, mk_ty()))
@@ -4077,7 +4836,7 @@ fn table_type(head: &[Expression], rows: &[Vec<Expression>]) -> (Type, Vec<Parse
 
     ty.reverse();
 
-    (Type::Table(ty), errors)
+    (Type::Table(ty.into()), errors)
 }
 
 pub fn parse_block_expression(working_set: &mut StateWorkingSet, span: Span) -> Expression {
@@ -4087,17 +4846,19 @@ pub fn parse_block_expression(working_set: &mut StateWorkingSet, span: Span) -> 
 
     let mut start = span.start;
     let mut end = span.end;
+    let mut is_closed = true;
 
     if bytes.starts_with(b"{") {
         start += 1;
     } else {
         working_set.error(ParseError::Expected("block", span));
-        return garbage(span);
+        return garbage(working_set, span);
     }
     if bytes.ends_with(b"}") {
         end -= 1;
     } else {
         working_set.error(ParseError::Unclosed("}".into(), Span::new(end, end)));
+        is_closed = false;
     }
 
     let inner_span = Span::new(start, end);
@@ -4127,34 +4888,17 @@ pub fn parse_block_expression(working_set: &mut StateWorkingSet, span: Span) -> 
 
     if let Some(signature) = signature {
         output.signature = signature.0;
-    } else if let Some(last) = working_set.delta.scope.last() {
-        // FIXME: this only supports the top $it. Is this sufficient?
-
-        if let Some(var_id) = last.get_var(b"$it") {
-            let mut signature = Signature::new("");
-            signature.required_positional.push(PositionalArg {
-                var_id: Some(*var_id),
-                name: "$it".into(),
-                desc: String::new(),
-                shape: SyntaxShape::Any,
-                default_value: None,
-            });
-            output.signature = Box::new(signature);
-        }
     }
 
     output.span = Some(span);
 
-    working_set.exit_scope();
-
-    let block_id = working_set.add_block(output);
-
-    Expression {
-        expr: Expr::Block(block_id),
-        span,
-        ty: Type::Block,
-        custom_completion: None,
+    if is_closed {
+        working_set.exit_scope();
     }
+
+    let block_id = working_set.add_block(Arc::new(output));
+
+    Expression::new(working_set, Expr::Block(block_id), span, Type::Block)
 }
 
 pub fn parse_match_block_expression(working_set: &mut StateWorkingSet, span: Span) -> Expression {
@@ -4162,17 +4906,19 @@ pub fn parse_match_block_expression(working_set: &mut StateWorkingSet, span: Spa
 
     let mut start = span.start;
     let mut end = span.end;
+    let mut is_closed = true;
 
     if bytes.starts_with(b"{") {
         start += 1;
     } else {
         working_set.error(ParseError::Expected("closure", span));
-        return garbage(span);
+        return garbage(working_set, span);
     }
     if bytes.ends_with(b"}") {
         end -= 1;
     } else {
         working_set.error(ParseError::Unclosed("}".into(), Span::new(end, end)));
+        is_closed = false;
     }
 
     let inner_span = Span::new(start, end);
@@ -4226,8 +4972,6 @@ pub fn parse_match_block_expression(working_set: &mut StateWorkingSet, span: Spa
                         "end of input".into(),
                         Span::new(output[position - 1].span.end, output[position - 1].span.end),
                     ));
-
-                    working_set.exit_scope();
                     break;
                 }
 
@@ -4241,8 +4985,6 @@ pub fn parse_match_block_expression(working_set: &mut StateWorkingSet, span: Spa
                         "end of input".into(),
                         Span::new(output[position - 1].span.end, output[position - 1].span.end),
                     ));
-
-                    working_set.exit_scope();
                     break;
                 } else {
                     connector = working_set.get_span_contents(output[position].span);
@@ -4283,7 +5025,7 @@ pub fn parse_match_block_expression(working_set: &mut StateWorkingSet, span: Spa
 
             if output.get(position).is_none() {
                 working_set.error(mk_err());
-                return garbage(span);
+                return garbage(working_set, span);
             };
 
             let (tokens, found) = if let Some((pos, _)) = output[position..]
@@ -4292,7 +5034,7 @@ pub fn parse_match_block_expression(working_set: &mut StateWorkingSet, span: Spa
             {
                 if position + pos == position {
                     working_set.error(mk_err());
-                    return garbage(span);
+                    return garbage(working_set, span);
                 }
 
                 (&output[position..position + pos], true)
@@ -4308,7 +5050,7 @@ pub fn parse_match_block_expression(working_set: &mut StateWorkingSet, span: Spa
                 &SyntaxShape::MathExpression,
             );
 
-            pattern.guard = Some(guard);
+            pattern.guard = Some(Box::new(guard));
             position += if found { start + 1 } else { start };
             connector = working_set.get_span_contents(output[position].span);
         }
@@ -4342,17 +5084,19 @@ pub fn parse_match_block_expression(working_set: &mut StateWorkingSet, span: Spa
             &SyntaxShape::OneOf(vec![SyntaxShape::Block, SyntaxShape::Expression]),
         );
         position += 1;
-        working_set.exit_scope();
+        if is_closed {
+            working_set.exit_scope();
+        }
 
         output_matches.push((pattern, result));
     }
 
-    Expression {
-        expr: Expr::MatchBlock(output_matches),
+    Expression::new(
+        working_set,
+        Expr::MatchBlock(output_matches),
         span,
-        ty: Type::Any,
-        custom_completion: None,
-    }
+        Type::Any,
+    )
 }
 
 pub fn parse_closure_expression(
@@ -4366,17 +5110,19 @@ pub fn parse_closure_expression(
 
     let mut start = span.start;
     let mut end = span.end;
+    let mut is_closed = true;
 
     if bytes.starts_with(b"{") {
         start += 1;
     } else {
         working_set.error(ParseError::Expected("closure", span));
-        return garbage(span);
+        return garbage(working_set, span);
     }
     if bytes.ends_with(b"}") {
         end -= 1;
     } else {
         working_set.error(ParseError::Unclosed("}".into(), Span::new(end, end)));
+        is_closed = false;
     }
 
     let inner_span = Span::new(start, end);
@@ -4409,7 +5155,7 @@ pub fn parse_closure_expression(
                 } = token.1
                 {
                     end_span = Some(span);
-                    amt_to_skip = token.0;
+                    amt_to_skip += token.0;
                     break;
                 }
             }
@@ -4417,6 +5163,7 @@ pub fn parse_closure_expression(
             let end_point = if let Some(span) = end_span {
                 span.end
             } else {
+                working_set.error(ParseError::Unclosed("|".into(), Span::new(end, end)));
                 end
             };
 
@@ -4436,66 +5183,61 @@ pub fn parse_closure_expression(
     };
 
     // TODO: Finish this
-    if let SyntaxShape::Closure(Some(v)) = shape {
-        if let Some((sig, sig_span)) = &signature {
-            if sig.num_positionals() > v.len() {
-                working_set.error(ParseError::ExpectedWithStringMsg(
-                    format!(
-                        "{} closure parameter{}",
-                        v.len(),
-                        if v.len() > 1 { "s" } else { "" }
-                    ),
+    if let SyntaxShape::Closure(Some(v)) = shape
+        && let Some((sig, sig_span)) = &signature
+    {
+        if sig.num_positionals() > v.len() {
+            working_set.error(ParseError::ExpectedWithStringMsg(
+                format!(
+                    "{} closure parameter{}",
+                    v.len(),
+                    if v.len() > 1 { "s" } else { "" }
+                ),
+                *sig_span,
+            ));
+        }
+
+        for (expected, PositionalArg { name, shape, .. }) in
+            v.iter().zip(sig.required_positional.iter())
+        {
+            if expected != shape && *shape != SyntaxShape::Any {
+                working_set.error(ParseError::ParameterMismatchType(
+                    name.to_owned(),
+                    expected.to_string(),
+                    shape.to_string(),
                     *sig_span,
                 ));
-            }
-
-            for (expected, PositionalArg { name, shape, .. }) in
-                v.iter().zip(sig.required_positional.iter())
-            {
-                if expected != shape && *shape != SyntaxShape::Any {
-                    working_set.error(ParseError::ParameterMismatchType(
-                        name.to_owned(),
-                        expected.to_string(),
-                        shape.to_string(),
-                        *sig_span,
-                    ));
-                }
             }
         }
     }
 
     let mut output = parse_block(working_set, &output[amt_to_skip..], span, false, false);
 
+    // NOTE: closures need to be compiled eagerly due to these reasons:
+    //  - their `Block`s (which contains their `IrBlock`) are stored in the working_set
+    //  - Ir compiler does not have mutable access to the working_set and can't attach `IrBlock`s
+    //  to existing `Block`s
+    // so they can't be compiled as part of their parent `Block`'s compilation
+    //
+    // If the compiler used a mechanism similar to the `EngineState`/`StateWorkingSet` divide, we
+    // could defer all compilation and apply the generated delta to `StateWorkingSet` afterwards.
+    if working_set.parse_errors.is_empty() {
+        compile_block(working_set, &mut output);
+    }
+
     if let Some(signature) = signature {
         output.signature = signature.0;
-    } else if let Some(last) = working_set.delta.scope.last() {
-        // FIXME: this only supports the top $it. Is this sufficient?
-
-        if let Some(var_id) = last.get_var(b"$it") {
-            let mut signature = Signature::new("");
-            signature.required_positional.push(PositionalArg {
-                var_id: Some(*var_id),
-                name: "$it".into(),
-                desc: String::new(),
-                shape: SyntaxShape::Any,
-                default_value: None,
-            });
-            output.signature = Box::new(signature);
-        }
     }
 
     output.span = Some(span);
 
-    working_set.exit_scope();
-
-    let block_id = working_set.add_block(output);
-
-    Expression {
-        expr: Expr::Closure(block_id),
-        span,
-        ty: Type::Closure,
-        custom_completion: None,
+    if is_closed {
+        working_set.exit_scope();
     }
+
+    let block_id = working_set.add_block(Arc::new(output));
+
+    Expression::new(working_set, Expr::Closure(block_id), span, Type::Closure)
 }
 
 pub fn parse_value(
@@ -4503,50 +5245,35 @@ pub fn parse_value(
     span: Span,
     shape: &SyntaxShape,
 ) -> Expression {
-    trace!("parsing: value: {}", shape);
+    trace!("parsing: value: {shape}");
 
     let bytes = working_set.get_span_contents(span);
 
     if bytes.is_empty() {
         working_set.error(ParseError::IncompleteParser(span));
-        return garbage(span);
+        return garbage(working_set, span);
     }
 
     // Check for reserved keyword values
     match bytes {
         b"true" => {
             if matches!(shape, SyntaxShape::Boolean) || matches!(shape, SyntaxShape::Any) {
-                return Expression {
-                    expr: Expr::Bool(true),
-                    span,
-                    ty: Type::Bool,
-                    custom_completion: None,
-                };
+                return Expression::new(working_set, Expr::Bool(true), span, Type::Bool);
             } else {
-                working_set.error(ParseError::Expected("non-boolean value", span));
-                return Expression::garbage(span);
+                working_set.error(ParseError::ExpectedWithStringMsg(shape.to_string(), span));
+                return Expression::garbage(working_set, span);
             }
         }
         b"false" => {
             if matches!(shape, SyntaxShape::Boolean) || matches!(shape, SyntaxShape::Any) {
-                return Expression {
-                    expr: Expr::Bool(false),
-                    span,
-                    ty: Type::Bool,
-                    custom_completion: None,
-                };
+                return Expression::new(working_set, Expr::Bool(false), span, Type::Bool);
             } else {
-                working_set.error(ParseError::Expected("non-boolean value", span));
-                return Expression::garbage(span);
+                working_set.error(ParseError::ExpectedWithStringMsg(shape.to_string(), span));
+                return Expression::garbage(working_set, span);
             }
         }
         b"null" => {
-            return Expression {
-                expr: Expr::Nothing,
-                span,
-                ty: Type::Nothing,
-                custom_completion: None,
-            };
+            return Expression::new(working_set, Expr::Nothing, span, Type::Nothing);
         }
         b"-inf" | b"inf" | b"NaN" => {
             return parse_float(working_set, span);
@@ -4565,28 +5292,38 @@ pub fn parse_value(
             | SyntaxShape::Signature
             | SyntaxShape::Filepath
             | SyntaxShape::String
-            | SyntaxShape::GlobPattern => {}
+            | SyntaxShape::GlobPattern
+            | SyntaxShape::ExternalArgument => {}
+            SyntaxShape::OneOf(possible_shapes) => {
+                if !possible_shapes
+                    .iter()
+                    .any(|s| matches!(s, SyntaxShape::List(_)))
+                {
+                    working_set.error(ParseError::Expected("non-[] value", span));
+                    return Expression::garbage(working_set, span);
+                }
+            }
             _ => {
                 working_set.error(ParseError::Expected("non-[] value", span));
-                return Expression::garbage(span);
+                return Expression::garbage(working_set, span);
             }
         },
+        b'r' if bytes.len() > 1 && bytes[1] == b'#' => {
+            return parse_raw_string(working_set, span);
+        }
         _ => {}
     }
 
     match shape {
-        SyntaxShape::CompleterWrapper(shape, custom_completion) => {
-            let mut expression = parse_value(working_set, span, shape);
-            expression.custom_completion = Some(*custom_completion);
-            expression
-        }
         SyntaxShape::Number => parse_number(working_set, span),
         SyntaxShape::Float => parse_float(working_set, span),
         SyntaxShape::Int => parse_int(working_set, span),
         SyntaxShape::Duration => parse_duration(working_set, span),
         SyntaxShape::DateTime => parse_datetime(working_set, span),
         SyntaxShape::Filesize => parse_filesize(working_set, span),
-        SyntaxShape::Range => parse_range(working_set, span),
+        SyntaxShape::Range => {
+            parse_range(working_set, span).unwrap_or_else(|| garbage(working_set, span))
+        }
         SyntaxShape::Filepath => parse_filepath(working_set, span),
         SyntaxShape::Directory => parse_directory(working_set, span),
         SyntaxShape::GlobPattern => parse_glob_pattern(working_set, span),
@@ -4598,41 +5335,36 @@ pub fn parse_value(
             } else {
                 working_set.error(ParseError::Expected("signature", span));
 
-                Expression::garbage(span)
+                Expression::garbage(working_set, span)
             }
         }
         SyntaxShape::List(elem) => {
             if bytes.starts_with(b"[") {
-                parse_list_expression(working_set, span, elem)
+                parse_table_expression(working_set, span, elem)
             } else {
                 working_set.error(ParseError::Expected("list", span));
 
-                Expression::garbage(span)
+                Expression::garbage(working_set, span)
             }
         }
         SyntaxShape::Table(_) => {
             if bytes.starts_with(b"[") {
-                parse_table_expression(working_set, span)
+                parse_table_expression(working_set, span, &SyntaxShape::Any)
             } else {
                 working_set.error(ParseError::Expected("table", span));
 
-                Expression::garbage(span)
+                Expression::garbage(working_set, span)
             }
         }
         SyntaxShape::CellPath => parse_simple_cell_path(working_set, span),
         SyntaxShape::Boolean => {
             // Redundant, though we catch bad boolean parses here
             if bytes == b"true" || bytes == b"false" {
-                Expression {
-                    expr: Expr::Bool(true),
-                    span,
-                    ty: Type::Bool,
-                    custom_completion: None,
-                }
+                Expression::new(working_set, Expr::Bool(true), span, Type::Bool)
             } else {
                 working_set.error(ParseError::Expected("bool", span));
 
-                Expression::garbage(span)
+                Expression::garbage(working_set, span)
             }
         }
 
@@ -4641,7 +5373,12 @@ pub fn parse_value(
         SyntaxShape::Block | SyntaxShape::Closure(..) | SyntaxShape::Record(_) => {
             working_set.error(ParseError::Expected("block, closure or record", span));
 
-            Expression::garbage(span)
+            Expression::garbage(working_set, span)
+        }
+
+        SyntaxShape::ExternalArgument => parse_regular_external_arg(working_set, span),
+        SyntaxShape::OneOf(possible_shapes) => {
+            parse_oneof(working_set, &[span], &mut 0, possible_shapes, false)
         }
 
         SyntaxShape::Any => {
@@ -4651,9 +5388,9 @@ pub fn parse_value(
             } else {
                 let shapes = [
                     SyntaxShape::Binary,
+                    SyntaxShape::Range,
                     SyntaxShape::Filesize,
                     SyntaxShape::Duration,
-                    SyntaxShape::Range,
                     SyntaxShape::DateTime,
                     SyntaxShape::Int,
                     SyntaxShape::Number,
@@ -4682,7 +5419,7 @@ pub fn parse_value(
                     }
                 }
                 working_set.error(ParseError::Expected("any shape", span));
-                garbage(span)
+                garbage(working_set, span)
             }
         }
         x => {
@@ -4690,49 +5427,179 @@ pub fn parse_value(
                 x.to_type().to_string(),
                 span,
             ));
-            garbage(span)
+            garbage(working_set, span)
         }
     }
+}
+
+pub fn parse_assignment_operator(working_set: &mut StateWorkingSet, span: Span) -> Expression {
+    let contents = working_set.get_span_contents(span);
+
+    let operator = match contents {
+        b"=" => Operator::Assignment(Assignment::Assign),
+        b"+=" => Operator::Assignment(Assignment::AddAssign),
+        b"-=" => Operator::Assignment(Assignment::SubtractAssign),
+        b"*=" => Operator::Assignment(Assignment::MultiplyAssign),
+        b"/=" => Operator::Assignment(Assignment::DivideAssign),
+        b"++=" => Operator::Assignment(Assignment::ConcatenateAssign),
+        _ => {
+            working_set.error(ParseError::Expected("assignment operator", span));
+            return garbage(working_set, span);
+        }
+    };
+
+    Expression::new(working_set, Expr::Operator(operator), span, Type::Any)
+}
+
+pub fn parse_assignment_expression(
+    working_set: &mut StateWorkingSet,
+    spans: &[Span],
+) -> Expression {
+    trace!("parsing: assignment expression");
+    let expr_span = Span::concat(spans);
+
+    // Assignment always has the most precedence, and its right-hand side can be a pipeline
+    let Some(op_index) = spans
+        .iter()
+        .position(|span| is_assignment_operator(working_set.get_span_contents(*span)))
+    else {
+        working_set.error(ParseError::Expected("assignment expression", expr_span));
+        return garbage(working_set, expr_span);
+    };
+
+    let lhs_spans = &spans[0..op_index];
+    let op_span = spans[op_index];
+    let rhs_spans = &spans[(op_index + 1)..];
+
+    if lhs_spans.is_empty() {
+        working_set.error(ParseError::Expected(
+            "left hand side of assignment",
+            op_span,
+        ));
+        return garbage(working_set, expr_span);
+    }
+
+    if rhs_spans.is_empty() {
+        working_set.error(ParseError::Expected(
+            "right hand side of assignment",
+            op_span,
+        ));
+        return garbage(working_set, expr_span);
+    }
+
+    // Parse the lhs and operator as usual for a math expression
+    let mut lhs = parse_expression(working_set, lhs_spans);
+    // make sure that lhs is a mutable variable.
+    match &lhs.expr {
+        Expr::FullCellPath(p) => {
+            if let Expr::Var(var_id) = p.head.expr
+                && var_id != nu_protocol::ENV_VARIABLE_ID
+                && !working_set.get_variable(var_id).mutable
+            {
+                working_set.error(ParseError::AssignmentRequiresMutableVar(lhs.span))
+            }
+        }
+        _ => working_set.error(ParseError::AssignmentRequiresVar(lhs.span)),
+    }
+
+    let mut operator = parse_assignment_operator(working_set, op_span);
+
+    // Re-parse the right-hand side as a subexpression
+    let rhs_span = Span::concat(rhs_spans);
+
+    let (rhs_tokens, rhs_error) = lex(
+        working_set.get_span_contents(rhs_span),
+        rhs_span.start,
+        &[],
+        &[],
+        false,
+    );
+    working_set.parse_errors.extend(rhs_error);
+
+    trace!("parsing: assignment right-hand side subexpression");
+    let rhs_block = parse_block(working_set, &rhs_tokens, rhs_span, false, true);
+    let rhs_ty = rhs_block.output_type();
+
+    // TEMP: double-check that if the RHS block starts with an external call, it must start with a
+    // caret. This is to mitigate the change in assignment parsing introduced in 0.97.0 which could
+    // result in unintentional execution of commands.
+    if let Some(Expr::ExternalCall(head, ..)) = rhs_block
+        .pipelines
+        .first()
+        .and_then(|pipeline| pipeline.elements.first())
+        .map(|element| &element.expr.expr)
+    {
+        let contents = working_set.get_span_contents(Span {
+            start: head.span.start - 1,
+            end: head.span.end,
+        });
+        if !contents.starts_with(b"^") {
+            working_set.parse_errors.push(ParseError::LabeledErrorWithHelp {
+                error: "External command calls must be explicit in assignments".into(),
+                label: "add a caret (^) before the command name if you intended to run and capture its output".into(),
+                help: "the parsing of assignments was changed in 0.97.0, and this would have previously been treated as a string. Alternatively, quote the string with single or double quotes to avoid it being interpreted as a command name. This restriction may be removed in a future release.".into(),
+                span: head.span,
+            });
+        }
+    }
+
+    let rhs_block_id = working_set.add_block(Arc::new(rhs_block));
+    let mut rhs = Expression::new(
+        working_set,
+        Expr::Subexpression(rhs_block_id),
+        rhs_span,
+        rhs_ty,
+    );
+
+    let (result_ty, err) = math_result_type(working_set, &mut lhs, &mut operator, &mut rhs);
+    if let Some(err) = err {
+        working_set.parse_errors.push(err);
+    }
+
+    Expression::new(
+        working_set,
+        Expr::BinaryOp(Box::new(lhs), Box::new(operator), Box::new(rhs)),
+        expr_span,
+        result_ty,
+    )
 }
 
 pub fn parse_operator(working_set: &mut StateWorkingSet, span: Span) -> Expression {
     let contents = working_set.get_span_contents(span);
 
     let operator = match contents {
-        b"=" => Operator::Assignment(Assignment::Assign),
-        b"+=" => Operator::Assignment(Assignment::PlusAssign),
-        b"++=" => Operator::Assignment(Assignment::AppendAssign),
-        b"-=" => Operator::Assignment(Assignment::MinusAssign),
-        b"*=" => Operator::Assignment(Assignment::MultiplyAssign),
-        b"/=" => Operator::Assignment(Assignment::DivideAssign),
         b"==" => Operator::Comparison(Comparison::Equal),
         b"!=" => Operator::Comparison(Comparison::NotEqual),
         b"<" => Operator::Comparison(Comparison::LessThan),
         b"<=" => Operator::Comparison(Comparison::LessThanOrEqual),
         b">" => Operator::Comparison(Comparison::GreaterThan),
         b">=" => Operator::Comparison(Comparison::GreaterThanOrEqual),
-        b"=~" => Operator::Comparison(Comparison::RegexMatch),
-        b"!~" => Operator::Comparison(Comparison::NotRegexMatch),
-        b"+" => Operator::Math(Math::Plus),
-        b"++" => Operator::Math(Math::Append),
-        b"-" => Operator::Math(Math::Minus),
-        b"*" => Operator::Math(Math::Multiply),
-        b"/" => Operator::Math(Math::Divide),
-        b"//" => Operator::Math(Math::FloorDivision),
+        b"=~" | b"like" => Operator::Comparison(Comparison::RegexMatch),
+        b"!~" | b"not-like" => Operator::Comparison(Comparison::NotRegexMatch),
         b"in" => Operator::Comparison(Comparison::In),
         b"not-in" => Operator::Comparison(Comparison::NotIn),
+        b"has" => Operator::Comparison(Comparison::Has),
+        b"not-has" => Operator::Comparison(Comparison::NotHas),
+        b"starts-with" => Operator::Comparison(Comparison::StartsWith),
+        b"not-starts-with" => Operator::Comparison(Comparison::NotStartsWith),
+        b"ends-with" => Operator::Comparison(Comparison::EndsWith),
+        b"not-ends-with" => Operator::Comparison(Comparison::NotEndsWith),
+        b"+" => Operator::Math(Math::Add),
+        b"-" => Operator::Math(Math::Subtract),
+        b"*" => Operator::Math(Math::Multiply),
+        b"/" => Operator::Math(Math::Divide),
+        b"//" => Operator::Math(Math::FloorDivide),
         b"mod" => Operator::Math(Math::Modulo),
+        b"**" => Operator::Math(Math::Pow),
+        b"++" => Operator::Math(Math::Concatenate),
         b"bit-or" => Operator::Bits(Bits::BitOr),
         b"bit-xor" => Operator::Bits(Bits::BitXor),
         b"bit-and" => Operator::Bits(Bits::BitAnd),
         b"bit-shl" => Operator::Bits(Bits::ShiftLeft),
         b"bit-shr" => Operator::Bits(Bits::ShiftRight),
-        b"starts-with" => Operator::Comparison(Comparison::StartsWith),
-        b"ends-with" => Operator::Comparison(Comparison::EndsWith),
-        b"and" => Operator::Boolean(Boolean::And),
         b"or" => Operator::Boolean(Boolean::Or),
         b"xor" => Operator::Boolean(Boolean::Xor),
-        b"**" => Operator::Math(Math::Pow),
+        b"and" => Operator::Boolean(Boolean::And),
         // WARNING: not actual operators below! Error handling only
         pow @ (b"^" | b"pow") => {
             working_set.error(ParseError::UnknownOperator(
@@ -4744,7 +5611,7 @@ pub fn parse_operator(working_set: &mut StateWorkingSet, span: Span) -> Expressi
                 "Use '**' for exponentiation or 'bit-xor' for bitwise XOR.",
                 span,
             ));
-            return garbage(span);
+            return garbage(working_set, span);
         }
         equality @ (b"is" | b"===") => {
             working_set.error(ParseError::UnknownOperator(
@@ -4756,15 +5623,15 @@ pub fn parse_operator(working_set: &mut StateWorkingSet, span: Span) -> Expressi
                 "Did you mean '=='?",
                 span,
             ));
-            return garbage(span);
+            return garbage(working_set, span);
         }
         b"contains" => {
             working_set.error(ParseError::UnknownOperator(
                 "contains",
-                "Did you mean '$string =~ $pattern' or '$element in $container'?",
+                "Did you mean 'has'?",
                 span,
             ));
-            return garbage(span);
+            return garbage(working_set, span);
         }
         b"%" => {
             working_set.error(ParseError::UnknownOperator(
@@ -4772,7 +5639,7 @@ pub fn parse_operator(working_set: &mut StateWorkingSet, span: Span) -> Expressi
                 "Did you mean 'mod'?",
                 span,
             ));
-            return garbage(span);
+            return garbage(working_set, span);
         }
         b"&" => {
             working_set.error(ParseError::UnknownOperator(
@@ -4780,7 +5647,7 @@ pub fn parse_operator(working_set: &mut StateWorkingSet, span: Span) -> Expressi
                 "Did you mean 'bit-and'?",
                 span,
             ));
-            return garbage(span);
+            return garbage(working_set, span);
         }
         b"<<" => {
             working_set.error(ParseError::UnknownOperator(
@@ -4788,7 +5655,7 @@ pub fn parse_operator(working_set: &mut StateWorkingSet, span: Span) -> Expressi
                 "Did you mean 'bit-shl'?",
                 span,
             ));
-            return garbage(span);
+            return garbage(working_set, span);
         }
         b">>" => {
             working_set.error(ParseError::UnknownOperator(
@@ -4796,7 +5663,7 @@ pub fn parse_operator(working_set: &mut StateWorkingSet, span: Span) -> Expressi
                 "Did you mean 'bit-shr'?",
                 span,
             ));
-            return garbage(span);
+            return garbage(working_set, span);
         }
         bits @ (b"bits-and" | b"bits-xor" | b"bits-or" | b"bits-shl" | b"bits-shr") => {
             working_set.error(ParseError::UnknownOperator(
@@ -4818,20 +5685,19 @@ pub fn parse_operator(working_set: &mut StateWorkingSet, span: Span) -> Expressi
                 },
                 span,
             ));
-            return garbage(span);
+            return garbage(working_set, span);
+        }
+        op if is_assignment_operator(op) => {
+            working_set.error(ParseError::Expected("a non-assignment operator", span));
+            return garbage(working_set, span);
         }
         _ => {
             working_set.error(ParseError::Expected("operator", span));
-            return garbage(span);
+            return garbage(working_set, span);
         }
     };
 
-    Expression {
-        expr: Expr::Operator(operator),
-        span,
-        ty: Type::Any,
-        custom_completion: None,
-    }
+    Expression::new(working_set, Expr::Operator(operator), span, Type::Any)
 }
 
 pub fn parse_math_expression(
@@ -4854,7 +5720,7 @@ pub fn parse_math_expression(
     let mut expr_stack: Vec<Expression> = vec![];
 
     let mut idx = 0;
-    let mut last_prec = 1000000;
+    let mut last_prec = u8::MAX;
 
     let first_span = working_set.get_span_contents(spans[0]);
 
@@ -4863,13 +5729,13 @@ pub fn parse_math_expression(
     if first_span == b"if" || first_span == b"match" {
         // If expression
         if spans.len() > 1 {
-            return parse_call(working_set, spans, spans[0], false);
+            return parse_call(working_set, spans, spans[0]);
         } else {
             working_set.error(ParseError::Expected(
                 "expression",
                 Span::new(spans[0].end, spans[0].end),
             ));
-            return garbage(spans[0]);
+            return garbage(working_set, spans[0]);
         }
     } else if first_span == b"not" {
         not_start_spans.push(spans[idx].start);
@@ -4890,19 +5756,19 @@ pub fn parse_math_expression(
                 "expression",
                 Span::new(spans[idx - 1].end, spans[idx - 1].end),
             ));
-            return garbage(spans[idx - 1]);
+            return garbage(working_set, spans[idx - 1]);
         }
     }
 
     let mut lhs = parse_value(working_set, spans[idx], &SyntaxShape::Any);
 
     for not_start_span in not_start_spans.iter().rev() {
-        lhs = Expression {
-            expr: Expr::UnaryNot(Box::new(lhs)),
-            span: Span::new(*not_start_span, spans[idx].end),
-            ty: Type::Bool,
-            custom_completion: None,
-        };
+        lhs = Expression::new(
+            working_set,
+            Expr::UnaryNot(Box::new(lhs)),
+            Span::new(*not_start_span, spans[idx].end),
+            Type::Bool,
+        );
     }
     not_start_spans.clear();
 
@@ -4928,8 +5794,9 @@ pub fn parse_math_expression(
             // Handle broken math expr `1 +` etc
             working_set.error(ParseError::IncompleteMathExpression(spans[idx - 1]));
 
-            expr_stack.push(Expression::garbage(spans[idx - 1]));
-            expr_stack.push(Expression::garbage(spans[idx - 1]));
+            expr_stack.push(Expression::garbage(working_set, spans[idx - 1]));
+            let missing_span = Span::new(spans[idx - 1].end, spans[idx - 1].end);
+            expr_stack.push(Expression::garbage(working_set, missing_span));
 
             break;
         }
@@ -4938,7 +5805,7 @@ pub fn parse_math_expression(
         // allow `if` to be a special value for assignment.
 
         if content == b"if" || content == b"match" {
-            let rhs = parse_call(working_set, &spans[idx..], spans[0], false);
+            let rhs = parse_call(working_set, &spans[idx..], spans[0]);
             expr_stack.push(op);
             expr_stack.push(rhs);
             break;
@@ -4961,22 +5828,27 @@ pub fn parse_math_expression(
                     "expression",
                     Span::new(spans[idx - 1].end, spans[idx - 1].end),
                 ));
-                return garbage(spans[idx - 1]);
+                return garbage(working_set, spans[idx - 1]);
             }
         }
         let mut rhs = parse_value(working_set, spans[idx], &SyntaxShape::Any);
 
         for not_start_span in not_start_spans.iter().rev() {
-            rhs = Expression {
-                expr: Expr::UnaryNot(Box::new(rhs)),
-                span: Span::new(*not_start_span, spans[idx].end),
-                ty: Type::Bool,
-                custom_completion: None,
-            };
+            rhs = Expression::new(
+                working_set,
+                Expr::UnaryNot(Box::new(rhs)),
+                Span::new(*not_start_span, spans[idx].end),
+                Type::Bool,
+            );
         }
         not_start_spans.clear();
 
-        while op_prec <= last_prec && expr_stack.len() > 1 {
+        // Parsing power must be right-associative unlike most operations which are left
+        // Hence, we should not collapse if the last and current operations are both power
+        let is_left_associative =
+            op.expr != Expr::Operator(Operator::Math(Math::Pow)) && op_prec <= last_prec;
+
+        while is_left_associative && expr_stack.len() > 1 {
             // Collapse the right associated operations first
             // so that we can get back to a stack with a lower precedence
             let mut rhs = expr_stack
@@ -5007,13 +5879,13 @@ pub fn parse_math_expression(
                 working_set.error(err);
             }
 
-            let op_span = span(&[lhs.span, rhs.span]);
-            expr_stack.push(Expression {
-                expr: Expr::BinaryOp(Box::new(lhs), Box::new(op), Box::new(rhs)),
-                span: op_span,
-                ty: result_ty,
-                custom_completion: None,
-            });
+            let op_span = Span::append(lhs.span, rhs.span);
+            expr_stack.push(Expression::new(
+                working_set,
+                Expr::BinaryOp(Box::new(lhs), Box::new(op), Box::new(rhs)),
+                op_span,
+                result_ty,
+            ));
         }
         expr_stack.push(op);
         expr_stack.push(rhs);
@@ -5043,13 +5915,13 @@ pub fn parse_math_expression(
             working_set.error(err)
         }
 
-        let binary_op_span = span(&[lhs.span, rhs.span]);
-        expr_stack.push(Expression {
-            expr: Expr::BinaryOp(Box::new(lhs), Box::new(op), Box::new(rhs)),
-            span: binary_op_span,
-            ty: result_ty,
-            custom_completion: None,
-        });
+        let binary_op_span = Span::append(lhs.span, rhs.span);
+        expr_stack.push(Expression::new(
+            working_set,
+            Expr::BinaryOp(Box::new(lhs), Box::new(op), Box::new(rhs)),
+            binary_op_span,
+            result_ty,
+        ));
     }
 
     expr_stack
@@ -5057,11 +5929,7 @@ pub fn parse_math_expression(
         .expect("internal error: expression stack empty")
 }
 
-pub fn parse_expression(
-    working_set: &mut StateWorkingSet,
-    spans: &[Span],
-    is_subexpression: bool,
-) -> Expression {
+pub fn parse_expression(working_set: &mut StateWorkingSet, spans: &[Span]) -> Expression {
     trace!("parsing: expression");
 
     let mut pos = 0;
@@ -5071,57 +5939,53 @@ pub fn parse_expression(
         // Check if there is any environment shorthand
         let name = working_set.get_span_contents(spans[pos]);
 
-        let split = name.splitn(2, |x| *x == b'=');
-        let split: Vec<_> = split.collect();
-        if !name.starts_with(b"^")
-            && split.len() == 2
-            && !split[0].is_empty()
-            && !split[0].ends_with(b"..")
-        // was range op ..=
-        {
-            let point = split[0].len() + 1;
+        let split: Vec<_> = name.splitn(2, |x| *x == b'=').collect();
+        if split.len() != 2 || !is_env_variable_name(split[0]) {
+            break;
+        }
 
-            let starting_error_count = working_set.parse_errors.len();
+        let point = split[0].len() + 1;
+        let starting_error_count = working_set.parse_errors.len();
 
-            let lhs = parse_string_strict(
-                working_set,
-                Span::new(spans[pos].start, spans[pos].start + point - 1),
-            );
-            let rhs = if spans[pos].start + point < spans[pos].end {
-                let rhs_span = Span::new(spans[pos].start + point, spans[pos].end);
-
-                if working_set.get_span_contents(rhs_span).starts_with(b"$") {
-                    parse_dollar_expr(working_set, rhs_span)
-                } else {
-                    parse_string_strict(working_set, rhs_span)
-                }
+        let rhs = if spans[pos].start + point < spans[pos].end {
+            let rhs_span = Span::new(spans[pos].start + point, spans[pos].end);
+            if split[1].starts_with(b"$") {
+                parse_dollar_expr(working_set, rhs_span)
             } else {
-                Expression {
-                    expr: Expr::String(String::new()),
-                    span: Span::unknown(),
-                    ty: Type::Nothing,
-                    custom_completion: None,
-                }
-            };
-
-            if starting_error_count == working_set.parse_errors.len() {
-                shorthand.push((lhs, rhs));
-                pos += 1;
-            } else {
-                working_set.parse_errors.truncate(starting_error_count);
-                break;
+                parse_string_strict(working_set, rhs_span)
             }
         } else {
+            Expression::new(
+                working_set,
+                Expr::String(String::new()),
+                Span::unknown(),
+                Type::Nothing,
+            )
+        };
+
+        let lhs_span = Span::new(spans[pos].start, spans[pos].start + point - 1);
+        let lhs = parse_string_strict(working_set, lhs_span);
+
+        if starting_error_count == working_set.parse_errors.len() {
+            shorthand.push((lhs, rhs));
+            pos += 1;
+        } else {
+            working_set.parse_errors.truncate(starting_error_count);
             break;
         }
     }
 
     if pos == spans.len() {
         working_set.error(ParseError::UnknownCommand(spans[0]));
-        return garbage(span(spans));
+        return garbage(working_set, Span::concat(spans));
     }
 
-    let output = if is_math_expression_like(working_set, spans[pos]) {
+    let output = if spans[pos..]
+        .iter()
+        .any(|span| is_assignment_operator(working_set.get_span_contents(*span)))
+    {
+        parse_assignment_expression(working_set, &spans[pos..])
+    } else if is_math_expression_like(working_set, spans[pos]) {
         parse_math_expression(working_set, &spans[pos..], None)
     } else {
         let bytes = working_set.get_span_contents(spans[pos]).to_vec();
@@ -5129,14 +5993,14 @@ pub fn parse_expression(
         // For now, check for special parses of certain keywords
         match bytes.as_slice() {
             b"def" | b"extern" | b"for" | b"module" | b"use" | b"source" | b"alias" | b"export"
-            | b"hide" => {
+            | b"export-env" | b"hide" => {
                 working_set.error(ParseError::BuiltinCommandInPipeline(
                     String::from_utf8(bytes)
                         .expect("builtin commands bytes should be able to convert to string"),
                     spans[0],
                 ));
 
-                parse_call(working_set, &spans[pos..], spans[0], is_subexpression)
+                parse_call(working_set, &spans[pos..], spans[0])
             }
             b"let" | b"const" | b"mut" => {
                 working_set.error(ParseError::AssignInPipeline(
@@ -5154,82 +6018,79 @@ pub fn parse_expression(
                     .to_string(),
                     spans[0],
                 ));
-                parse_call(working_set, &spans[pos..], spans[0], is_subexpression)
+                parse_call(working_set, &spans[pos..], spans[0])
             }
             b"overlay" => {
                 if spans.len() > 1 && working_set.get_span_contents(spans[1]) == b"list" {
                     // whitelist 'overlay list'
-                    parse_call(working_set, &spans[pos..], spans[0], is_subexpression)
+                    parse_call(working_set, &spans[pos..], spans[0])
                 } else {
                     working_set.error(ParseError::BuiltinCommandInPipeline(
                         "overlay".into(),
                         spans[0],
                     ));
 
-                    parse_call(working_set, &spans[pos..], spans[0], is_subexpression)
+                    parse_call(working_set, &spans[pos..], spans[0])
                 }
             }
             b"where" => parse_where_expr(working_set, &spans[pos..]),
             #[cfg(feature = "plugin")]
-            b"register" => {
-                working_set.error(ParseError::BuiltinCommandInPipeline(
-                    "plugin".into(),
-                    spans[0],
-                ));
+            b"plugin" => {
+                if spans.len() > 1 && working_set.get_span_contents(spans[1]) == b"use" {
+                    // only 'plugin use' is banned
+                    working_set.error(ParseError::BuiltinCommandInPipeline(
+                        "plugin use".into(),
+                        spans[0],
+                    ));
+                }
 
-                parse_call(working_set, &spans[pos..], spans[0], is_subexpression)
+                parse_call(working_set, &spans[pos..], spans[0])
             }
 
-            _ => parse_call(working_set, &spans[pos..], spans[0], is_subexpression),
+            _ => parse_call(working_set, &spans[pos..], spans[0]),
         }
     };
 
-    let with_env = working_set.find_decl(b"with-env");
-
     if !shorthand.is_empty() {
+        let with_env = working_set.find_decl(b"with-env");
         if let Some(decl_id) = with_env {
             let mut block = Block::default();
             let ty = output.ty.clone();
             block.pipelines = vec![Pipeline::from_vec(vec![output])];
+            block.span = Some(Span::concat(spans));
 
-            let block_id = working_set.add_block(block);
+            compile_block(working_set, &mut block);
+
+            let block_id = working_set.add_block(Arc::new(block));
 
             let mut env_vars = vec![];
             for sh in shorthand {
-                env_vars.push(sh.0);
-                env_vars.push(sh.1);
+                env_vars.push(RecordItem::Pair(sh.0, sh.1));
             }
 
             let arguments = vec![
-                Argument::Positional(Expression {
-                    expr: Expr::List(env_vars),
-                    span: span(&spans[..pos]),
-                    ty: Type::Any,
-                    custom_completion: None,
-                }),
-                Argument::Positional(Expression {
-                    expr: Expr::Closure(block_id),
-                    span: span(&spans[pos..]),
-                    ty: Type::Closure,
-                    custom_completion: None,
-                }),
+                Argument::Positional(Expression::new(
+                    working_set,
+                    Expr::Record(env_vars),
+                    Span::concat(&spans[..pos]),
+                    Type::Any,
+                )),
+                Argument::Positional(Expression::new(
+                    working_set,
+                    Expr::Closure(block_id),
+                    Span::concat(&spans[pos..]),
+                    Type::Closure,
+                )),
             ];
 
             let expr = Expr::Call(Box::new(Call {
                 head: Span::unknown(),
                 decl_id,
                 arguments,
-                redirect_stdout: true,
-                redirect_stderr: false,
                 parser_info: HashMap::new(),
             }));
 
-            Expression {
-                expr,
-                custom_completion: None,
-                span: span(spans),
-                ty,
-            }
+            Expression::new(working_set, expr, Span::concat(spans), ty)
         } else {
             output
         }
@@ -5238,22 +6099,9 @@ pub fn parse_expression(
     }
 }
 
-pub fn parse_variable(working_set: &mut StateWorkingSet, span: Span) -> Option<VarId> {
-    let bytes = working_set.get_span_contents(span);
-
-    if is_variable(bytes) {
-        working_set.find_variable(bytes)
-    } else {
-        working_set.error(ParseError::Expected("valid variable name", span));
-
-        None
-    }
-}
-
 pub fn parse_builtin_commands(
     working_set: &mut StateWorkingSet,
     lite_command: &LiteCommand,
-    is_subexpression: bool,
 ) -> Pipeline {
     trace!("parsing: builtin commands");
     if !is_math_expression_like(working_set, lite_command.parts[0])
@@ -5266,12 +6114,7 @@ pub fn parse_builtin_commands(
             if cmd.is_alias() {
                 // Parse keywords that can be aliased. Note that we check for "unaliasable" keywords
                 // because alias can have any name, therefore, we can't check for "aliasable" keywords.
-                let call_expr = parse_call(
-                    working_set,
-                    &lite_command.parts,
-                    lite_command.parts[0],
-                    is_subexpression,
-                );
+                let call_expr = parse_call(working_set, &lite_command.parts, lite_command.parts[0]);
 
                 if let Expression {
                     expr: Expr::Call(call),
@@ -5292,36 +6135,140 @@ pub fn parse_builtin_commands(
     }
 
     trace!("parsing: checking for keywords");
-    let name = working_set.get_span_contents(lite_command.parts[0]);
+    let name = lite_command
+        .command_parts()
+        .first()
+        .map(|s| working_set.get_span_contents(*s))
+        .unwrap_or(b"");
 
     match name {
+        // `parse_def` and `parse_extern` work both with and without attributes
         b"def" => parse_def(working_set, lite_command, None).0,
         b"extern" => parse_extern(working_set, lite_command, None),
-        b"let" => parse_let(working_set, &lite_command.parts),
-        b"const" => parse_const(working_set, &lite_command.parts),
-        b"mut" => parse_mut(working_set, &lite_command.parts),
+        // `parse_export_in_block` also handles attributes by itself
+        b"export" => parse_export_in_block(working_set, lite_command),
+        b"export-env" => parse_export_env(working_set, &lite_command.parts).0,
+        // Other definitions can't have attributes, so we handle attributes here with parse_attribute_block
+        _ if lite_command.has_attributes() => parse_attribute_block(working_set, lite_command),
+        b"let" => parse_let(
+            working_set,
+            &lite_command
+                .parts_including_redirection()
+                .collect::<Vec<Span>>(),
+        ),
+        b"const" => parse_const(working_set, &lite_command.parts).0,
+        b"mut" => parse_mut(
+            working_set,
+            &lite_command
+                .parts_including_redirection()
+                .collect::<Vec<Span>>(),
+        ),
         b"for" => {
-            let expr = parse_for(working_set, &lite_command.parts);
+            let expr = parse_for(working_set, lite_command);
             Pipeline::from_vec(vec![expr])
         }
         b"alias" => parse_alias(working_set, lite_command, None),
         b"module" => parse_module(working_set, lite_command, None).0,
-        b"use" => {
-            let (pipeline, _) = parse_use(working_set, &lite_command.parts);
-            pipeline
+        b"use" => parse_use(working_set, lite_command, None).0,
+        b"overlay" => {
+            if let Some(redirection) = lite_command.redirection.as_ref() {
+                working_set.error(redirecting_builtin_error("overlay", redirection));
+                return garbage_pipeline(working_set, &lite_command.parts);
+            }
+            parse_keyword(working_set, lite_command)
         }
-        b"overlay" => parse_keyword(working_set, lite_command, is_subexpression),
-        b"source" | b"source-env" => parse_source(working_set, &lite_command.parts),
-        b"export" => parse_export_in_block(working_set, lite_command),
-        b"hide" => parse_hide(working_set, &lite_command.parts),
-        b"where" => parse_where(working_set, &lite_command.parts),
+        b"source" | b"source-env" => parse_source(working_set, lite_command),
+        b"hide" => parse_hide(working_set, lite_command),
+        b"where" => parse_where(working_set, lite_command),
+        // Only "plugin use" is a keyword
         #[cfg(feature = "plugin")]
-        b"register" => parse_register(working_set, &lite_command.parts),
-        _ => {
-            let expr = parse_expression(working_set, &lite_command.parts, is_subexpression);
-
-            Pipeline::from_vec(vec![expr])
+        b"plugin"
+            if lite_command
+                .parts
+                .get(1)
+                .is_some_and(|span| working_set.get_span_contents(*span) == b"use") =>
+        {
+            if let Some(redirection) = lite_command.redirection.as_ref() {
+                working_set.error(redirecting_builtin_error("plugin use", redirection));
+                return garbage_pipeline(working_set, &lite_command.parts);
+            }
+            parse_keyword(working_set, lite_command)
         }
+        _ => {
+            let element = parse_pipeline_element(working_set, lite_command);
+
+            // There is still a chance to make `parse_pipeline_element` parse into
+            // some keyword that should apply side effects first, Example:
+            //
+            // module a { export alias b = overlay use first.nu };
+            // use a
+            // a b
+            //
+            // In this case, `a b` will be parsed as a pipeline element, which leads
+            // to the `overlay use` command.
+            // In this case, we need to ensure that the side effects of these keywords
+            // are applied.
+            if let Expression {
+                expr: Expr::Call(call),
+                ..
+            } = &element.expr
+            {
+                // Apply parse keyword side effects
+                let cmd = working_set.get_decl(call.decl_id);
+                match cmd.name() {
+                    "overlay hide" => return parse_overlay_hide(working_set, call.clone()),
+                    "overlay new" => return parse_overlay_new(working_set, call.clone()),
+                    "overlay use" => return parse_overlay_use(working_set, call.clone()),
+                    _ => { /* this alias is not a parser keyword */ }
+                }
+            }
+            Pipeline {
+                elements: vec![element],
+            }
+        }
+    }
+}
+
+fn check_record_key_or_value(
+    working_set: &StateWorkingSet,
+    expr: &Expression,
+    position: &str,
+) -> Option<ParseError> {
+    let bareword_error = |string_value: &Expression| {
+        working_set
+            .get_span_contents(string_value.span)
+            .iter()
+            .find_position(|b| **b == b':')
+            .map(|(i, _)| {
+                let colon_position = i + string_value.span.start;
+                ParseError::InvalidLiteral(
+                    "colon".to_string(),
+                    format!("bare word specifying record {position}"),
+                    Span::new(colon_position, colon_position + 1),
+                )
+            })
+    };
+    let value_span = working_set.get_span_contents(expr.span);
+    match expr.expr {
+        Expr::String(_) => {
+            if ![b'"', b'\'', b'`'].contains(&value_span[0]) {
+                bareword_error(expr)
+            } else {
+                None
+            }
+        }
+        Expr::StringInterpolation(ref expressions) => {
+            if value_span[0] != b'$' {
+                expressions
+                    .iter()
+                    .filter(|expr| matches!(expr.expr, Expr::String(_)))
+                    .filter_map(bareword_error)
+                    .next()
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -5335,19 +6282,71 @@ pub fn parse_record(working_set: &mut StateWorkingSet, span: Span) -> Expression
         start += 1;
     } else {
         working_set.error(ParseError::Expected("{", Span::new(start, start + 1)));
-        return garbage(span);
+        return garbage(working_set, span);
     }
 
+    let mut unclosed = false;
+    let mut extra_tokens = false;
     if bytes.ends_with(b"}") {
         end -= 1;
     } else {
-        working_set.error(ParseError::Unclosed("}".into(), Span::new(end, end)));
+        unclosed = true;
     }
 
     let inner_span = Span::new(start, end);
-    let source = working_set.get_span_contents(inner_span);
 
-    let (tokens, err) = lex(source, start, &[b'\n', b'\r', b','], &[b':'], true);
+    let mut lex_state = LexState {
+        input: working_set.get_span_contents(inner_span),
+        output: Vec::new(),
+        error: None,
+        span_offset: start,
+    };
+    while !lex_state.input.is_empty() {
+        if let Some(ParseError::Unbalanced(left, right, _)) = lex_state.error.as_ref()
+            && left == "{"
+            && right == "}"
+        {
+            extra_tokens = true;
+            unclosed = false;
+            break;
+        }
+        let additional_whitespace = &[b'\n', b'\r', b','];
+        if lex_n_tokens(&mut lex_state, additional_whitespace, &[b':'], true, 1) < 1 {
+            break;
+        };
+        let span = lex_state
+            .output
+            .last()
+            .expect("should have gotten 1 token")
+            .span;
+        let contents = working_set.get_span_contents(span);
+        if contents.len() > 3
+            && contents.starts_with(b"...")
+            && (contents[3] == b'$' || contents[3] == b'{' || contents[3] == b'(')
+        {
+            // This was a spread operator, so there's no value
+            continue;
+        }
+        // Get token for colon
+        if lex_n_tokens(&mut lex_state, additional_whitespace, &[b':'], true, 1) < 1 {
+            break;
+        };
+        // Get token for value
+        if lex_n_tokens(&mut lex_state, additional_whitespace, &[], true, 1) < 1 {
+            break;
+        };
+    }
+    let (tokens, err) = (lex_state.output, lex_state.error);
+
+    if unclosed {
+        working_set.error(ParseError::Unclosed("}".into(), Span::new(end, end)));
+    } else if extra_tokens {
+        working_set.error(ParseError::ExtraTokensAfterClosingDelimiter(Span::new(
+            lex_state.span_offset,
+            end,
+        )));
+    }
+
     if let Some(err) = err {
         working_set.error(err);
     }
@@ -5374,7 +6373,7 @@ pub fn parse_record(working_set: &mut StateWorkingSet, span: Span) -> Expression
             match &inner.ty {
                 Type::Record(inner_fields) => {
                     if let Some(fields) = &mut field_types {
-                        for (field, ty) in inner_fields {
+                        for (field, ty) in inner_fields.as_ref() {
                             fields.push((field.clone(), ty.clone()));
                         }
                     }
@@ -5391,7 +6390,22 @@ pub fn parse_record(working_set: &mut StateWorkingSet, span: Span) -> Expression
             ));
         } else {
             // Normal key-value pair
-            let field = parse_value(working_set, curr_span, &SyntaxShape::Any);
+            let field_token = &tokens[idx];
+            let field = if field_token.contents != TokenContents::Item {
+                working_set.error(ParseError::Expected(
+                    "item in record key position",
+                    Span::new(field_token.span.start, field_token.span.end),
+                ));
+                garbage(working_set, curr_span)
+            } else {
+                let field = parse_value(working_set, curr_span, &SyntaxShape::Any);
+                if let Some(error) = check_record_key_or_value(working_set, &field, "key") {
+                    working_set.error(error);
+                    garbage(working_set, field.span)
+                } else {
+                    field
+                }
+            };
 
             idx += 1;
             if idx == tokens.len() {
@@ -5400,8 +6414,8 @@ pub fn parse_record(working_set: &mut StateWorkingSet, span: Span) -> Expression
                     Span::new(curr_span.end, curr_span.end),
                 ));
                 output.push(RecordItem::Pair(
-                    garbage(curr_span),
-                    garbage(Span::new(curr_span.end, curr_span.end)),
+                    garbage(working_set, curr_span),
+                    garbage(working_set, Span::new(curr_span.end, curr_span.end)),
                 ));
                 break;
             }
@@ -5415,10 +6429,10 @@ pub fn parse_record(working_set: &mut StateWorkingSet, span: Span) -> Expression
                 ));
                 output.push(RecordItem::Pair(
                     field,
-                    garbage(Span::new(
-                        colon_span.start,
-                        tokens[tokens.len() - 1].span.end,
-                    )),
+                    garbage(
+                        working_set,
+                        Span::new(colon_span.start, tokens[tokens.len() - 1].span.end),
+                    ),
                 ));
                 break;
             }
@@ -5428,12 +6442,34 @@ pub fn parse_record(working_set: &mut StateWorkingSet, span: Span) -> Expression
                     Span::new(colon_span.end, colon_span.end),
                 ));
                 output.push(RecordItem::Pair(
-                    garbage(Span::new(curr_span.start, colon_span.end)),
-                    garbage(Span::new(colon_span.end, tokens[tokens.len() - 1].span.end)),
+                    garbage(working_set, Span::new(curr_span.start, colon_span.end)),
+                    garbage(
+                        working_set,
+                        Span::new(colon_span.end, tokens[tokens.len() - 1].span.end),
+                    ),
                 ));
                 break;
             }
-            let value = parse_value(working_set, tokens[idx].span, &SyntaxShape::Any);
+
+            let value_token = &tokens[idx];
+            let value = if value_token.contents != TokenContents::Item {
+                working_set.error(ParseError::Expected(
+                    "item in record value position",
+                    Span::new(value_token.span.start, value_token.span.end),
+                ));
+                garbage(
+                    working_set,
+                    Span::new(value_token.span.start, value_token.span.end),
+                )
+            } else {
+                let value = parse_value(working_set, tokens[idx].span, &SyntaxShape::Any);
+                if let Some(parse_error) = check_record_key_or_value(working_set, &value, "value") {
+                    working_set.error(parse_error);
+                    garbage(working_set, value.span)
+                } else {
+                    value
+                }
+            };
             idx += 1;
 
             if let Some(field) = field.as_string() {
@@ -5449,291 +6485,110 @@ pub fn parse_record(working_set: &mut StateWorkingSet, span: Span) -> Expression
         }
     }
 
-    Expression {
-        expr: Expr::Record(output),
+    Expression::new(
+        working_set,
+        Expr::Record(output),
         span,
-        ty: (if let Some(fields) = field_types {
-            Type::Record(fields)
+        if let Some(fields) = field_types {
+            Type::Record(fields.into())
         } else {
             Type::Any
-        }),
-        custom_completion: None,
+        },
+    )
+}
+
+fn parse_redirection_target(
+    working_set: &mut StateWorkingSet,
+    target: &LiteRedirectionTarget,
+) -> RedirectionTarget {
+    match target {
+        LiteRedirectionTarget::File {
+            connector,
+            file,
+            append,
+        } => RedirectionTarget::File {
+            expr: parse_value(working_set, *file, &SyntaxShape::Any),
+            append: *append,
+            span: *connector,
+        },
+        LiteRedirectionTarget::Pipe { connector } => RedirectionTarget::Pipe { span: *connector },
     }
 }
 
-pub fn parse_pipeline(
+pub(crate) fn parse_redirection(
     working_set: &mut StateWorkingSet,
-    pipeline: &LitePipeline,
-    is_subexpression: bool,
-    pipeline_index: usize,
-) -> Pipeline {
+    target: &LiteRedirection,
+) -> PipelineRedirection {
+    match target {
+        LiteRedirection::Single { source, target } => PipelineRedirection::Single {
+            source: *source,
+            target: parse_redirection_target(working_set, target),
+        },
+        LiteRedirection::Separate { out, err } => PipelineRedirection::Separate {
+            out: parse_redirection_target(working_set, out),
+            err: parse_redirection_target(working_set, err),
+        },
+    }
+}
+
+fn parse_pipeline_element(
+    working_set: &mut StateWorkingSet,
+    command: &LiteCommand,
+) -> PipelineElement {
+    trace!("parsing: pipeline element");
+
+    let expr = parse_expression(working_set, &command.parts);
+
+    let redirection = command
+        .redirection
+        .as_ref()
+        .map(|r| parse_redirection(working_set, r));
+
+    PipelineElement {
+        pipe: command.pipe,
+        expr,
+        redirection,
+    }
+}
+
+pub(crate) fn redirecting_builtin_error(
+    name: &'static str,
+    redirection: &LiteRedirection,
+) -> ParseError {
+    match redirection {
+        LiteRedirection::Single { target, .. } => {
+            ParseError::RedirectingBuiltinCommand(name, target.connector(), None)
+        }
+        LiteRedirection::Separate { out, err } => ParseError::RedirectingBuiltinCommand(
+            name,
+            out.connector().min(err.connector()),
+            Some(out.connector().max(err.connector())),
+        ),
+    }
+}
+
+pub fn parse_pipeline(working_set: &mut StateWorkingSet, pipeline: &LitePipeline) -> Pipeline {
     if pipeline.commands.len() > 1 {
-        // Special case: allow `let` and `mut` to consume the whole pipeline, eg) `let abc = "foo" | str length`
-        match &pipeline.commands[0] {
-            LiteElement::Command(_, command) if !command.parts.is_empty() => {
-                if working_set.get_span_contents(command.parts[0]) == b"let"
-                    || working_set.get_span_contents(command.parts[0]) == b"mut"
-                {
-                    let mut new_command = LiteCommand {
-                        comments: vec![],
-                        parts: command.parts.clone(),
-                    };
-
-                    for command in &pipeline.commands[1..] {
-                        match command {
-                            LiteElement::Command(Some(pipe_span), command)
-                            | LiteElement::ErrPipedCommand(Some(pipe_span), command)
-                            | LiteElement::OutErrPipedCommand(Some(pipe_span), command) => {
-                                new_command.parts.push(*pipe_span);
-
-                                new_command.comments.extend_from_slice(&command.comments);
-                                new_command.parts.extend_from_slice(&command.parts);
-                            }
-                            LiteElement::Redirection(span, ..) => {
-                                working_set.error(ParseError::RedirectionInLetMut(*span, None))
-                            }
-                            LiteElement::SeparateRedirection { out, err } => {
-                                working_set.error(ParseError::RedirectionInLetMut(
-                                    out.0.min(err.0),
-                                    Some(out.0.max(err.0)),
-                                ))
-                            }
-                            LiteElement::SameTargetRedirection { redirection, .. } => working_set
-                                .error(ParseError::RedirectionInLetMut(redirection.0, None)),
-                            _ => panic!("unsupported"),
-                        }
-                    }
-
-                    // if the 'let' is complete enough, use it, if not, fall through for now
-                    if new_command.parts.len() > 3 {
-                        let rhs_span = nu_protocol::span(&new_command.parts[3..]);
-
-                        new_command.parts.truncate(3);
-                        new_command.parts.push(rhs_span);
-
-                        let mut pipeline =
-                            parse_builtin_commands(working_set, &new_command, is_subexpression);
-
-                        if pipeline_index == 0 {
-                            let let_decl_id = working_set.find_decl(b"let");
-                            let mut_decl_id = working_set.find_decl(b"mut");
-                            for element in pipeline.elements.iter_mut() {
-                                if let PipelineElement::Expression(
-                                    _,
-                                    Expression {
-                                        expr: Expr::Call(call),
-                                        ..
-                                    },
-                                ) = element
-                                {
-                                    if Some(call.decl_id) == let_decl_id
-                                        || Some(call.decl_id) == mut_decl_id
-                                    {
-                                        // Do an expansion
-                                        if let Some(Expression {
-                                            expr: Expr::Block(block_id),
-                                            ..
-                                        }) = call.positional_iter_mut().nth(1)
-                                        {
-                                            let block = working_set.get_block(*block_id);
-
-                                            if let Some(PipelineElement::Expression(
-                                                prepend,
-                                                expr,
-                                            )) = block
-                                                .pipelines
-                                                .first()
-                                                .and_then(|p| p.elements.first())
-                                                .cloned()
-                                            {
-                                                if expr.has_in_variable(working_set) {
-                                                    let new_expr = PipelineElement::Expression(
-                                                        prepend,
-                                                        wrap_expr_with_collect(working_set, &expr),
-                                                    );
-
-                                                    let block =
-                                                        working_set.get_block_mut(*block_id);
-                                                    block.pipelines[0].elements[0] = new_expr;
-                                                }
-                                            }
-                                        }
-                                        continue;
-                                    } else if element.has_in_variable(working_set)
-                                        && !is_subexpression
-                                    {
-                                        *element = wrap_element_with_collect(working_set, element);
-                                    }
-                                } else if element.has_in_variable(working_set) && !is_subexpression
-                                {
-                                    *element = wrap_element_with_collect(working_set, element);
-                                }
-                            }
-                        }
-
-                        return pipeline;
-                    }
-                }
-            }
-            _ => {}
-        };
-
-        let mut output = pipeline
+        // Parse a normal multi command pipeline
+        let elements: Vec<_> = pipeline
             .commands
             .iter()
-            .map(|command| match command {
-                LiteElement::Command(span, command) => {
-                    trace!("parsing: pipeline element: command");
-                    let expr = parse_expression(working_set, &command.parts, is_subexpression);
-
-                    PipelineElement::Expression(*span, expr)
-                }
-                LiteElement::ErrPipedCommand(span, command) => {
-                    trace!("parsing: pipeline element: err piped command");
-                    let expr = parse_expression(working_set, &command.parts, is_subexpression);
-
-                    PipelineElement::ErrPipedExpression(*span, expr)
-                }
-                LiteElement::OutErrPipedCommand(span, command) => {
-                    trace!("parsing: pipeline element: err piped command");
-                    let expr = parse_expression(working_set, &command.parts, is_subexpression);
-
-                    PipelineElement::OutErrPipedExpression(*span, expr)
-                }
-                LiteElement::Redirection(span, redirection, command, is_append_mode) => {
-                    let expr = parse_value(working_set, command.parts[0], &SyntaxShape::Any);
-
-                    PipelineElement::Redirection(*span, redirection.clone(), expr, *is_append_mode)
-                }
-                LiteElement::SeparateRedirection {
-                    out: (out_span, out_command, out_append_mode),
-                    err: (err_span, err_command, err_append_mode),
-                } => {
-                    trace!("parsing: pipeline element: separate redirection");
-                    let out_expr =
-                        parse_value(working_set, out_command.parts[0], &SyntaxShape::Any);
-
-                    let err_expr =
-                        parse_value(working_set, err_command.parts[0], &SyntaxShape::Any);
-
-                    PipelineElement::SeparateRedirection {
-                        out: (*out_span, out_expr, *out_append_mode),
-                        err: (*err_span, err_expr, *err_append_mode),
-                    }
-                }
-                LiteElement::SameTargetRedirection {
-                    cmd: (cmd_span, command),
-                    redirection: (redirect_span, redirect_command, is_append_mode),
-                } => {
-                    trace!("parsing: pipeline element: same target redirection");
-                    let expr = parse_expression(working_set, &command.parts, is_subexpression);
-                    let redirect_expr =
-                        parse_value(working_set, redirect_command.parts[0], &SyntaxShape::Any);
-                    PipelineElement::SameTargetRedirection {
-                        cmd: (*cmd_span, expr),
-                        redirection: (*redirect_span, redirect_expr, *is_append_mode),
-                    }
+            .enumerate()
+            .map(|(index, element)| {
+                let element = parse_pipeline_element(working_set, element);
+                // Handle $in for pipeline elements beyond the first one
+                if index > 0 && element.has_in_variable(working_set) {
+                    wrap_element_with_collect(working_set, element.clone())
+                } else {
+                    element
                 }
             })
-            .collect::<Vec<PipelineElement>>();
+            .collect();
 
-        if is_subexpression {
-            for element in output.iter_mut().skip(1) {
-                if element.has_in_variable(working_set) {
-                    *element = wrap_element_with_collect(working_set, element);
-                }
-            }
-        } else {
-            for element in output.iter_mut() {
-                if element.has_in_variable(working_set) {
-                    *element = wrap_element_with_collect(working_set, element);
-                }
-            }
-        }
-
-        Pipeline { elements: output }
+        Pipeline { elements }
     } else {
-        match &pipeline.commands[0] {
-            LiteElement::Command(_, command)
-            | LiteElement::ErrPipedCommand(_, command)
-            | LiteElement::OutErrPipedCommand(_, command)
-            | LiteElement::Redirection(_, _, command, _)
-            | LiteElement::SeparateRedirection {
-                out: (_, command, _),
-                ..
-            } => {
-                let mut pipeline = parse_builtin_commands(working_set, command, is_subexpression);
-
-                let let_decl_id = working_set.find_decl(b"let");
-                let mut_decl_id = working_set.find_decl(b"mut");
-
-                if pipeline_index == 0 {
-                    for element in pipeline.elements.iter_mut() {
-                        if let PipelineElement::Expression(
-                            _,
-                            Expression {
-                                expr: Expr::Call(call),
-                                ..
-                            },
-                        ) = element
-                        {
-                            if Some(call.decl_id) == let_decl_id
-                                || Some(call.decl_id) == mut_decl_id
-                            {
-                                // Do an expansion
-                                if let Some(Expression {
-                                    expr: Expr::Block(block_id),
-                                    ..
-                                }) = call.positional_iter_mut().nth(1)
-                                {
-                                    let block = working_set.get_block(*block_id);
-
-                                    if let Some(PipelineElement::Expression(prepend, expr)) = block
-                                        .pipelines
-                                        .first()
-                                        .and_then(|p| p.elements.first())
-                                        .cloned()
-                                    {
-                                        if expr.has_in_variable(working_set) {
-                                            let new_expr = PipelineElement::Expression(
-                                                prepend,
-                                                wrap_expr_with_collect(working_set, &expr),
-                                            );
-
-                                            let block = working_set.get_block_mut(*block_id);
-                                            block.pipelines[0].elements[0] = new_expr;
-                                        }
-                                    }
-                                }
-                                continue;
-                            } else if element.has_in_variable(working_set) && !is_subexpression {
-                                *element = wrap_element_with_collect(working_set, element);
-                            }
-                        } else if element.has_in_variable(working_set) && !is_subexpression {
-                            *element = wrap_element_with_collect(working_set, element);
-                        }
-                    }
-                }
-                pipeline
-            }
-            LiteElement::SameTargetRedirection {
-                cmd: (span, command),
-                redirection: (redirect_span, redirect_cmd, is_append_mode),
-            } => {
-                trace!("parsing: pipeline element: same target redirection");
-                let expr = parse_expression(working_set, &command.parts, is_subexpression);
-
-                let redirect_expr =
-                    parse_value(working_set, redirect_cmd.parts[0], &SyntaxShape::Any);
-
-                Pipeline {
-                    elements: vec![PipelineElement::SameTargetRedirection {
-                        cmd: (*span, expr),
-                        redirection: (*redirect_span, redirect_expr, *is_append_mode),
-                    }],
-                }
-            }
-        }
+        // If there's only one command in the pipeline, this could be a builtin command
+        parse_builtin_commands(working_set, &pipeline.commands[0])
     }
 }
 
@@ -5744,12 +6599,12 @@ pub fn parse_block(
     scoped: bool,
     is_subexpression: bool,
 ) -> Block {
-    let (lite_block, err) = lite_parse(tokens);
+    let (lite_block, err) = lite_parse(tokens, working_set);
     if let Some(err) = err {
         working_set.error(err);
     }
 
-    trace!("parsing block: {:?}", lite_block);
+    trace!("parsing block: {lite_block:?}");
 
     if scoped {
         working_set.enter_scope();
@@ -5759,34 +6614,49 @@ pub fn parse_block(
     // that share the same block can see each other
     for pipeline in &lite_block.block {
         if pipeline.commands.len() == 1 {
-            match &pipeline.commands[0] {
-                LiteElement::Command(_, command)
-                | LiteElement::ErrPipedCommand(_, command)
-                | LiteElement::OutErrPipedCommand(_, command)
-                | LiteElement::Redirection(_, _, command, _)
-                | LiteElement::SeparateRedirection {
-                    out: (_, command, _),
-                    ..
-                }
-                | LiteElement::SameTargetRedirection {
-                    cmd: (_, command), ..
-                } => parse_def_predecl(working_set, &command.parts),
-            }
+            parse_def_predecl(working_set, pipeline.commands[0].command_parts())
         }
     }
 
     let mut block = Block::new_with_capacity(lite_block.block.len());
+    block.span = Some(span);
 
-    for (idx, lite_pipeline) in lite_block.block.iter().enumerate() {
-        let pipeline = parse_pipeline(working_set, lite_pipeline, is_subexpression, idx);
+    for lite_pipeline in &lite_block.block {
+        let pipeline = parse_pipeline(working_set, lite_pipeline);
         block.pipelines.push(pipeline);
+    }
+
+    // If this is not a subexpression and there are any pipelines where the first element has $in,
+    // we can wrap the whole block in collect so that they all reference the same $in
+    if !is_subexpression
+        && block
+            .pipelines
+            .iter()
+            .flat_map(|pipeline| pipeline.elements.first())
+            .any(|element| element.has_in_variable(working_set))
+    {
+        // Move the block out to prepare it to become a subexpression
+        let inner_block = std::mem::take(&mut block);
+        block.span = inner_block.span;
+        let ty = inner_block.output_type();
+        let block_id = working_set.add_block(Arc::new(inner_block));
+
+        // Now wrap it in a Collect expression, and put it in the block as the only pipeline
+        let subexpression = Expression::new(working_set, Expr::Subexpression(block_id), span, ty);
+        let collect = wrap_expr_with_collect(working_set, subexpression);
+
+        block.pipelines.push(Pipeline {
+            elements: vec![PipelineElement {
+                pipe: None,
+                expr: collect,
+                redirection: None,
+            }],
+        });
     }
 
     if scoped {
         working_set.exit_scope();
     }
-
-    block.span = Some(span);
 
     let errors = type_check::check_block_input_output(working_set, &block);
     if !errors.is_empty() {
@@ -5794,6 +6664,48 @@ pub fn parse_block(
     }
 
     block
+}
+
+/// Compile an [IrBlock][nu_protocol::ir::IrBlock] for the [Block], adding a compile error on
+/// failure.
+///
+/// To compile a block that's already in the [StateWorkingSet] use [compile_block_with_id]
+pub fn compile_block(working_set: &mut StateWorkingSet<'_>, block: &mut Block) {
+    if !working_set.parse_errors.is_empty() {
+        // This means there might be a bug in the parser, since calling this function while parse
+        // errors are present is a logic error. However, it's not fatal and it's best to continue
+        // without doing anything.
+        log::error!("compile_block called with parse errors");
+        return;
+    }
+
+    match nu_engine::compile(working_set, block) {
+        Ok(ir_block) => {
+            block.ir_block = Some(ir_block);
+        }
+        Err(err) => working_set.compile_errors.push(err),
+    }
+}
+
+/// Compile an [IrBlock][nu_protocol::ir::IrBlock] for a [Block] that's already in the
+/// [StateWorkingSet] using its id, adding a compile error on failure.
+pub fn compile_block_with_id(working_set: &mut StateWorkingSet<'_>, block_id: BlockId) {
+    if !working_set.parse_errors.is_empty() {
+        // This means there might be a bug in the parser, since calling this function while parse
+        // errors are present is a logic error. However, it's not fatal and it's best to continue
+        // without doing anything.
+        log::error!("compile_block_with_id called with parse errors");
+        return;
+    }
+
+    match nu_engine::compile(working_set, working_set.get_block(block_id)) {
+        Ok(ir_block) => {
+            working_set.get_block_mut(block_id).ir_block = Some(ir_block);
+        }
+        Err(err) => {
+            working_set.compile_errors.push(err);
+        }
+    };
 }
 
 pub fn discover_captures_in_closure(
@@ -5819,10 +6731,10 @@ pub fn discover_captures_in_closure(
             seen.push(var_id);
         }
     }
-    for positional in &block.signature.rest_positional {
-        if let Some(var_id) = positional.var_id {
-            seen.push(var_id);
-        }
+    if let Some(positional) = &block.signature.rest_positional
+        && let Some(var_id) = positional.var_id
+    {
+        seen.push(var_id);
     }
 
     for pipeline in &block.pipelines {
@@ -5854,32 +6766,27 @@ pub fn discover_captures_in_pipeline_element(
     seen_blocks: &mut HashMap<BlockId, Vec<(VarId, Span)>>,
     output: &mut Vec<(VarId, Span)>,
 ) -> Result<(), ParseError> {
-    match element {
-        PipelineElement::Expression(_, expression)
-        | PipelineElement::ErrPipedExpression(_, expression)
-        | PipelineElement::OutErrPipedExpression(_, expression)
-        | PipelineElement::Redirection(_, _, expression, _)
-        | PipelineElement::And(_, expression)
-        | PipelineElement::Or(_, expression) => {
-            discover_captures_in_expr(working_set, expression, seen, seen_blocks, output)
-        }
-        PipelineElement::SeparateRedirection {
-            out: (_, out_expr, _),
-            err: (_, err_expr, _),
-        } => {
-            discover_captures_in_expr(working_set, out_expr, seen, seen_blocks, output)?;
-            discover_captures_in_expr(working_set, err_expr, seen, seen_blocks, output)?;
-            Ok(())
-        }
-        PipelineElement::SameTargetRedirection {
-            cmd: (_, cmd_expr),
-            redirection: (_, redirect_expr, _),
-        } => {
-            discover_captures_in_expr(working_set, cmd_expr, seen, seen_blocks, output)?;
-            discover_captures_in_expr(working_set, redirect_expr, seen, seen_blocks, output)?;
-            Ok(())
+    discover_captures_in_expr(working_set, &element.expr, seen, seen_blocks, output)?;
+
+    if let Some(redirection) = element.redirection.as_ref() {
+        match redirection {
+            PipelineRedirection::Single { target, .. } => {
+                if let Some(expr) = target.expr() {
+                    discover_captures_in_expr(working_set, expr, seen, seen_blocks, output)?;
+                }
+            }
+            PipelineRedirection::Separate { out, err } => {
+                if let Some(expr) = out.expr() {
+                    discover_captures_in_expr(working_set, expr, seen, seen_blocks, output)?;
+                }
+                if let Some(expr) = err.expr() {
+                    discover_captures_in_expr(working_set, expr, seen, seen_blocks, output)?;
+                }
+            }
         }
     }
+
+    Ok(())
 }
 
 pub fn discover_captures_in_pattern(pattern: &MatchPattern, seen: &mut Vec<VarId>) {
@@ -5901,7 +6808,11 @@ pub fn discover_captures_in_pattern(pattern: &MatchPattern, seen: &mut Vec<VarId
             }
         }
         Pattern::Rest(var_id) => seen.push(*var_id),
-        Pattern::Value(_) | Pattern::IgnoreValue | Pattern::IgnoreRest | Pattern::Garbage => {}
+        Pattern::Expression(_)
+        | Pattern::Value(_)
+        | Pattern::IgnoreValue
+        | Pattern::IgnoreRest
+        | Pattern::Garbage => {}
     }
 }
 
@@ -5914,6 +6825,9 @@ pub fn discover_captures_in_expr(
     output: &mut Vec<(VarId, Span)>,
 ) -> Result<(), ParseError> {
     match &expr.expr {
+        Expr::AttributeBlock(ab) => {
+            discover_captures_in_expr(working_set, &ab.item, seen, seen_blocks, output)?;
+        }
         Expr::BinaryOp(lhs, _, rhs) => {
             discover_captures_in_expr(working_set, lhs, seen, seen_blocks, output)?;
             discover_captures_in_expr(working_set, rhs, seen, seen_blocks, output)?;
@@ -5936,12 +6850,11 @@ pub fn discover_captures_in_expr(
                 )?;
 
                 for (var_id, span) in results.iter() {
-                    if !seen.contains(var_id) {
-                        if let Some(variable) = working_set.get_variable_if_possible(*var_id) {
-                            if variable.mutable {
-                                return Err(ParseError::CaptureOfMutableVar(*span));
-                            }
-                        }
+                    if !seen.contains(var_id)
+                        && let Some(variable) = working_set.get_variable_if_possible(*var_id)
+                        && variable.mutable
+                    {
+                        return Err(ParseError::CaptureOfMutableVar(*span));
                     }
                 }
 
@@ -5981,7 +6894,7 @@ pub fn discover_captures_in_expr(
         Expr::Bool(_) => {}
         Expr::Call(call) => {
             let decl = working_set.get_decl(call.decl_id);
-            if let Some(block_id) = decl.get_block_id() {
+            if let Some(block_id) = decl.block_id() {
                 match seen_blocks.get(&block_id) {
                     Some(capture_list) => {
                         // Push captures onto the outer closure that aren't created by that outer closure
@@ -5994,9 +6907,9 @@ pub fn discover_captures_in_expr(
                     None => {
                         let block = working_set.get_block(block_id);
                         if !block.captures.is_empty() {
-                            for capture in &block.captures {
+                            for (capture, span) in &block.captures {
                                 if !seen.contains(capture) {
-                                    output.push((*capture, call.head));
+                                    output.push((*capture, *span));
                                 }
                             }
                         } else {
@@ -6045,10 +6958,10 @@ pub fn discover_captures_in_expr(
         }
         Expr::CellPath(_) => {}
         Expr::DateTime(_) => {}
-        Expr::ExternalCall(head, args, _) => {
+        Expr::ExternalCall(head, args) => {
             discover_captures_in_expr(working_set, head, seen, seen_blocks, output)?;
 
-            for ExternalArgument::Regular(expr) | ExternalArgument::Spread(expr) in args {
+            for ExternalArgument::Regular(expr) | ExternalArgument::Spread(expr) in args.as_ref() {
                 discover_captures_in_expr(working_set, expr, seen, seen_blocks, output)?;
             }
         }
@@ -6064,24 +6977,24 @@ pub fn discover_captures_in_expr(
         Expr::Nothing => {}
         Expr::GlobPattern(_, _) => {}
         Expr::Int(_) => {}
-        Expr::Keyword(_, _, expr) => {
-            discover_captures_in_expr(working_set, expr, seen, seen_blocks, output)?;
+        Expr::Keyword(kw) => {
+            discover_captures_in_expr(working_set, &kw.expr, seen, seen_blocks, output)?;
         }
-        Expr::List(exprs) => {
-            for expr in exprs {
-                discover_captures_in_expr(working_set, expr, seen, seen_blocks, output)?;
+        Expr::List(list) => {
+            for item in list {
+                discover_captures_in_expr(working_set, item.expr(), seen, seen_blocks, output)?;
             }
         }
         Expr::Operator(_) => {}
-        Expr::Range(expr1, expr2, expr3, _) => {
-            if let Some(expr) = expr1 {
-                discover_captures_in_expr(working_set, expr, seen, seen_blocks, output)?;
+        Expr::Range(range) => {
+            if let Some(from) = &range.from {
+                discover_captures_in_expr(working_set, from, seen, seen_blocks, output)?;
             }
-            if let Some(expr) = expr2 {
-                discover_captures_in_expr(working_set, expr, seen, seen_blocks, output)?;
+            if let Some(next) = &range.next {
+                discover_captures_in_expr(working_set, next, seen, seen_blocks, output)?;
             }
-            if let Some(expr) = expr3 {
-                discover_captures_in_expr(working_set, expr, seen, seen_blocks, output)?;
+            if let Some(to) = &range.to {
+                discover_captures_in_expr(working_set, to, seen, seen_blocks, output)?;
             }
         }
         Expr::Record(items) => {
@@ -6121,10 +7034,10 @@ pub fn discover_captures_in_expr(
                     seen.push(var_id);
                 }
             }
-            if let Some(rest) = &sig.rest_positional {
-                if let Some(var_id) = rest.var_id {
-                    seen.push(var_id);
-                }
+            if let Some(rest) = &sig.rest_positional
+                && let Some(var_id) = rest.var_id
+            {
+                seen.push(var_id);
             }
             for named in &sig.named {
                 if let Some(var_id) = named.var_id {
@@ -6133,7 +7046,8 @@ pub fn discover_captures_in_expr(
             }
         }
         Expr::String(_) => {}
-        Expr::StringInterpolation(exprs) => {
+        Expr::RawString(_) => {}
+        Expr::StringInterpolation(exprs) | Expr::GlobInterpolation(exprs, _) => {
             for expr in exprs {
                 discover_captures_in_expr(working_set, expr, seen, seen_blocks, output)?;
             }
@@ -6143,6 +7057,10 @@ pub fn discover_captures_in_expr(
                 discover_captures_in_pattern(&match_.0, seen);
                 discover_captures_in_expr(working_set, &match_.1, seen, seen_blocks, output)?;
             }
+        }
+        Expr::Collect(var_id, expr) => {
+            seen.push(*var_id);
+            discover_captures_in_expr(working_set, expr, seen, seen_blocks, output)?
         }
         Expr::RowCondition(block_id) | Expr::Subexpression(block_id) => {
             let block = working_set.get_block(*block_id);
@@ -6167,18 +7085,18 @@ pub fn discover_captures_in_expr(
                 }
             }
         }
-        Expr::Table(headers, values) => {
-            for header in headers {
+        Expr::Table(table) => {
+            for header in table.columns.as_ref() {
                 discover_captures_in_expr(working_set, header, seen, seen_blocks, output)?;
             }
-            for row in values {
-                for cell in row {
+            for row in table.rows.as_ref() {
+                for cell in row.as_ref() {
                     discover_captures_in_expr(working_set, cell, seen, seen_blocks, output)?;
                 }
             }
         }
-        Expr::ValueWithUnit(expr, _) => {
-            discover_captures_in_expr(working_set, expr, seen, seen_blocks, output)?;
+        Expr::ValueWithUnit(value) => {
+            discover_captures_in_expr(working_set, &value.expr, seen, seen_blocks, output)?;
         }
         Expr::Var(var_id) => {
             if (*var_id > ENV_VARIABLE_ID || *var_id == IN_VARIABLE_ID) && !seen.contains(var_id) {
@@ -6188,135 +7106,67 @@ pub fn discover_captures_in_expr(
         Expr::VarDecl(var_id) => {
             seen.push(*var_id);
         }
-        Expr::Spread(expr) => {
-            discover_captures_in_expr(working_set, expr, seen, seen_blocks, output)?;
-        }
     }
     Ok(())
 }
 
-fn wrap_element_with_collect(
+fn wrap_redirection_with_collect(
     working_set: &mut StateWorkingSet,
-    element: &PipelineElement,
-) -> PipelineElement {
-    match element {
-        PipelineElement::Expression(span, expression) => {
-            PipelineElement::Expression(*span, wrap_expr_with_collect(working_set, expression))
-        }
-        PipelineElement::ErrPipedExpression(span, expression) => {
-            PipelineElement::ErrPipedExpression(
-                *span,
-                wrap_expr_with_collect(working_set, expression),
-            )
-        }
-        PipelineElement::OutErrPipedExpression(span, expression) => {
-            PipelineElement::OutErrPipedExpression(
-                *span,
-                wrap_expr_with_collect(working_set, expression),
-            )
-        }
-        PipelineElement::Redirection(span, redirection, expression, is_append_mode) => {
-            PipelineElement::Redirection(
-                *span,
-                redirection.clone(),
-                wrap_expr_with_collect(working_set, expression),
-                *is_append_mode,
-            )
-        }
-        PipelineElement::SeparateRedirection {
-            out: (out_span, out_exp, out_append_mode),
-            err: (err_span, err_exp, err_append_mode),
-        } => PipelineElement::SeparateRedirection {
-            out: (
-                *out_span,
-                wrap_expr_with_collect(working_set, out_exp),
-                *out_append_mode,
-            ),
-            err: (
-                *err_span,
-                wrap_expr_with_collect(working_set, err_exp),
-                *err_append_mode,
-            ),
+    target: RedirectionTarget,
+) -> RedirectionTarget {
+    match target {
+        RedirectionTarget::File { expr, append, span } => RedirectionTarget::File {
+            expr: wrap_expr_with_collect(working_set, expr),
+            span,
+            append,
         },
-        PipelineElement::SameTargetRedirection {
-            cmd: (cmd_span, cmd_exp),
-            redirection: (redirect_span, redirect_exp, is_append_mode),
-        } => PipelineElement::SameTargetRedirection {
-            cmd: (*cmd_span, wrap_expr_with_collect(working_set, cmd_exp)),
-            redirection: (
-                *redirect_span,
-                wrap_expr_with_collect(working_set, redirect_exp),
-                *is_append_mode,
-            ),
-        },
-        PipelineElement::And(span, expression) => {
-            PipelineElement::And(*span, wrap_expr_with_collect(working_set, expression))
-        }
-        PipelineElement::Or(span, expression) => {
-            PipelineElement::Or(*span, wrap_expr_with_collect(working_set, expression))
-        }
+        RedirectionTarget::Pipe { span } => RedirectionTarget::Pipe { span },
     }
 }
 
-fn wrap_expr_with_collect(working_set: &mut StateWorkingSet, expr: &Expression) -> Expression {
+fn wrap_element_with_collect(
+    working_set: &mut StateWorkingSet,
+    element: PipelineElement,
+) -> PipelineElement {
+    PipelineElement {
+        pipe: element.pipe,
+        expr: wrap_expr_with_collect(working_set, element.expr),
+        redirection: element.redirection.map(|r| match r {
+            PipelineRedirection::Single { source, target } => PipelineRedirection::Single {
+                source,
+                target: wrap_redirection_with_collect(working_set, target),
+            },
+            PipelineRedirection::Separate { out, err } => PipelineRedirection::Separate {
+                out: wrap_redirection_with_collect(working_set, out),
+                err: wrap_redirection_with_collect(working_set, err),
+            },
+        }),
+    }
+}
+
+fn wrap_expr_with_collect(working_set: &mut StateWorkingSet, expr: Expression) -> Expression {
     let span = expr.span;
 
-    if let Some(decl_id) = working_set.find_decl(b"collect") {
-        let mut output = vec![];
+    // IN_VARIABLE_ID should get replaced with a unique variable, so that we don't have to
+    // execute as a closure
+    let var_id = working_set.add_variable(
+        b"$in".into(),
+        Span::new(span.start, span.start),
+        Type::Any,
+        false,
+    );
+    let mut expr = expr.clone();
+    expr.replace_in_variable(working_set, var_id);
 
-        let var_id = IN_VARIABLE_ID;
-        let mut signature = Signature::new("");
-        signature.required_positional.push(PositionalArg {
-            var_id: Some(var_id),
-            name: "$in".into(),
-            desc: String::new(),
-            shape: SyntaxShape::Any,
-            default_value: None,
-        });
-
-        let block = Block {
-            pipelines: vec![Pipeline::from_vec(vec![expr.clone()])],
-            signature: Box::new(signature),
-            ..Default::default()
-        };
-
-        let block_id = working_set.add_block(block);
-
-        output.push(Argument::Positional(Expression {
-            expr: Expr::Closure(block_id),
-            span,
-            ty: Type::Any,
-            custom_completion: None,
-        }));
-
-        output.push(Argument::Named((
-            Spanned {
-                item: "keep-env".to_string(),
-                span: Span::new(0, 0),
-            },
-            None,
-            None,
-        )));
-
-        // The containing, synthetic call to `collect`.
-        // We don't want to have a real span as it will confuse flattening
-        // The args are where we'll get the real info
-        Expression {
-            expr: Expr::Call(Box::new(Call {
-                head: Span::new(0, 0),
-                arguments: output,
-                decl_id,
-                redirect_stdout: true,
-                redirect_stderr: false,
-                parser_info: HashMap::new(),
-            })),
-            span,
-            ty: Type::Any,
-            custom_completion: None,
-        }
-    } else {
-        Expression::garbage(span)
-    }
+    // Bind the custom `$in` variable for that particular expression
+    let ty = expr.ty.clone();
+    Expression::new(
+        working_set,
+        Expr::Collect(var_id, Box::new(expr)),
+        span,
+        // We can expect it to have the same result type
+        ty,
+    )
 }
 
 // Parses a vector of u8 to create an AST Block. If a file name is given, then
@@ -6327,7 +7177,8 @@ pub fn parse(
     fname: Option<&str>,
     contents: &[u8],
     scoped: bool,
-) -> Block {
+) -> Arc<Block> {
+    trace!("parse");
     let name = match fname {
         Some(fname) => {
             // use the canonical name for this filename
@@ -6352,9 +7203,15 @@ pub fn parse(
                 working_set.error(err)
             }
 
-            parse_block(working_set, &output, new_span, scoped, false)
+            Arc::new(parse_block(working_set, &output, new_span, scoped, false))
         }
     };
+
+    // Top level `Block`s are compiled eagerly, as they don't have a parent which would cause them
+    // to be compiled later.
+    if working_set.parse_errors.is_empty() {
+        compile_block(working_set, Arc::make_mut(&mut output));
+    }
 
     let mut seen = vec![];
     let mut seen_blocks = HashMap::new();
@@ -6367,7 +7224,9 @@ pub fn parse(
         &mut seen_blocks,
         &mut captures,
     ) {
-        Ok(_) => output.captures = captures.into_iter().map(|(var_id, _)| var_id).collect(),
+        Ok(_) => {
+            Arc::make_mut(&mut output).captures = captures;
+        }
         Err(err) => working_set.error(err),
     }
 
@@ -6375,6 +7234,7 @@ pub fn parse(
     let mut errors = vec![];
     for (block_idx, block) in working_set.delta.blocks.iter().enumerate() {
         let block_id = block_idx + working_set.permanent_state.num_blocks();
+        let block_id = BlockId::new(block_id);
 
         if !seen_blocks.contains_key(&block_id) {
             let mut captures = vec![];
@@ -6406,9 +7266,21 @@ pub fn parse(
         // panic (again, in theory, this shouldn't be possible)
         let block = working_set.get_block(block_id);
         let block_captures_empty = block.captures.is_empty();
-        if !captures.is_empty() && block_captures_empty {
+        // need to check block_id >= working_set.permanent_state.num_blocks()
+        // to avoid mutate a block that is in the permanent state.
+        // this can happened if user defines a function with recursive call
+        // and pipe a variable to the command, e.g:
+        // def px [] { if true { 42 } else { px } };    # the block px is saved in permanent state.
+        // let x = 3
+        // $x | px
+        // If we don't guard for `block_id`, it will change captures of `px`, which is
+        // already saved in permanent state
+        if !captures.is_empty()
+            && block_captures_empty
+            && block_id.get() >= working_set.permanent_state.num_blocks()
+        {
             let block = working_set.get_block_mut(block_id);
-            block.captures = captures.into_iter().map(|(var_id, _)| var_id).collect();
+            block.captures = captures;
         }
     }
 

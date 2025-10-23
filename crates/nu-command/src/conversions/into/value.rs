@@ -1,14 +1,13 @@
-use crate::parse_date_from_string;
-use nu_engine::CallExt;
+use std::sync::OnceLock;
+
+use nu_engine::command_prelude::*;
 use nu_protocol::{
-    ast::Call,
-    engine::{Command, EngineState, Stack},
-    Category, Example, IntoInterruptiblePipelineData, PipelineData, PipelineIterator, ShellError,
-    Signature, Span, SyntaxShape, Type, Value,
+    BlockId, DeprecationEntry, DeprecationType, ReportMode, debugger::WithoutDebug,
+    report_shell_warning,
 };
-use once_cell::sync::Lazy;
-use regex::{Regex, RegexBuilder};
-use std::collections::HashSet;
+
+// TODO: remove this after deprecation phase
+static DEPRECATED_REDIRECT_BLOCK_ID: OnceLock<BlockId> = OnceLock::new();
 
 #[derive(Clone)]
 pub struct IntoValue;
@@ -19,11 +18,15 @@ impl Command for IntoValue {
     }
 
     fn signature(&self) -> Signature {
-        Signature::build("into value")
-            .input_output_types(vec![(Type::Table(vec![]), Type::Table(vec![]))])
+        Signature::build(self.name())
+            .description(self.description())
+            .extra_description(self.extra_description())
+            .input_output_type(Type::Any, Type::Any)
+            .category(Category::Conversions)
+            // TODO: remove these after deprecation phase
             .named(
                 "columns",
-                SyntaxShape::Table(vec![]),
+                SyntaxShape::List(Box::new(SyntaxShape::Any)),
                 "list of columns to update",
                 Some('c'),
             )
@@ -32,27 +35,43 @@ impl Command for IntoValue {
                 "For ints display them as human-readable file sizes",
                 Some('f'),
             )
-            .allow_variants_without_examples(true)
-            .category(Category::Filters)
     }
 
-    fn usage(&self) -> &str {
-        "Infer nushell datatype for each cell."
-    }
-
-    fn examples(&self) -> Vec<Example> {
+    fn deprecation_info(&self) -> Vec<DeprecationEntry> {
         vec![
-            Example {
-                description: "Infer Nushell values for each cell.",
-                example: "$table | into value",
-                result: None,
+            DeprecationEntry {
+                ty: DeprecationType::Flag("columns".to_string()),
+                report_mode: ReportMode::EveryUse,
+                since: Some("0.108.0".into()),
+                expected_removal: Some("0.109.0".into()),
+                help: Some("Use this flag on `detect type`.".into()),
             },
-            Example {
-                description: "Infer Nushell values for each cell in the given columns.",
-                example: "$table | into value -c [column1, column5]",
-                result: None,
+            DeprecationEntry {
+                ty: DeprecationType::Flag("prefer-filesizes".to_string()),
+                report_mode: ReportMode::EveryUse,
+                since: Some("0.108.0".into()),
+                expected_removal: Some("0.109.0".into()),
+                help: Some("Use this flag on `detect type`.".into()),
             },
         ]
+    }
+
+    fn description(&self) -> &str {
+        "Convert custom values into base values."
+    }
+
+    fn extra_description(&self) -> &str {
+        "Custom values from plugins have a base value representation. \
+        This extracts that base value representation. \
+        For streams use `collect`."
+    }
+
+    fn search_terms(&self) -> Vec<&str> {
+        vec!["custom", "base", "convert", "conversion"]
+    }
+
+    fn examples(&self) -> Vec<Example<'_>> {
+        vec![]
     }
 
     fn run(
@@ -62,427 +81,71 @@ impl Command for IntoValue {
         call: &Call,
         input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
-        let engine_state = engine_state.clone();
-        let metadata = input.metadata();
-        let ctrlc = engine_state.ctrlc.clone();
-        let span = call.head;
-        let display_as_filesizes = call.has_flag(&engine_state, stack, "prefer-filesizes")?;
-
-        // the columns to update
-        let columns: Option<Value> = call.get_flag(&engine_state, stack, "columns")?;
-        let columns: Option<HashSet<String>> = match columns {
-            Some(val) => Some(
-                val.into_list()?
-                    .into_iter()
-                    .map(Value::coerce_into_string)
-                    .collect::<Result<HashSet<String>, ShellError>>()?,
-            ),
-            None => None,
-        };
-
-        Ok(UpdateCellIterator {
-            input: input.into_iter(),
-            columns,
-            display_as_filesizes,
-            span,
+        if let PipelineData::Value(v @ Value::Custom { .. }, metadata) = input {
+            let span = v.span();
+            let val = v.into_custom_value()?;
+            return Ok(PipelineData::value(val.to_base_value(span)?, metadata));
         }
-        .into_pipeline_data(ctrlc)
-        .set_metadata(metadata))
+
+        if let Some(block_id) = DEPRECATED_REDIRECT_BLOCK_ID.get() {
+            report_shell_warning(
+            engine_state,
+            &ShellWarning::Deprecated {
+                dep_type: "Moved Command".into(),
+                label: "Detecting types of tables is moved to `detect types`.".into(),
+                span: call.head,
+                help: Some("Use `update cells {detect type}` instead. In the future this will be a no-op for nushell native values.".into()),
+                report_mode: ReportMode::EveryUse,
+            },
+        );
+
+            let Some(block) = engine_state.try_get_block(*block_id) else {
+                return Err(ShellError::GenericError {
+                    error: "Block ID not found".into(),
+                    msg: format!("Block ID {} not found in this EngineState", block_id.get()),
+                    span: Some(call.head),
+                    help: Some("Make sure the same EngineState for IntoValue::add_deprecated_call was used here.".into()),
+                    inner: vec![],
+                });
+            };
+            let execution_data =
+                nu_engine::eval_block::<WithoutDebug>(engine_state, stack, block, input)?;
+            return Ok(execution_data.body);
+        }
+
+        Ok(input)
     }
 }
 
-struct UpdateCellIterator {
-    input: PipelineIterator,
-    columns: Option<HashSet<String>>,
-    display_as_filesizes: bool,
-    span: Span,
-}
-
-impl Iterator for UpdateCellIterator {
-    type Item = Value;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self.input.next() {
-            Some(val) => {
-                if let Some(ref cols) = self.columns {
-                    if !val.columns().any(|c| cols.contains(c)) {
-                        return Some(val);
-                    }
-                }
-
-                let span = val.span();
-                match val {
-                    Value::Record { val, .. } => Some(Value::record(
-                        val.into_iter()
-                            .map(|(col, val)| match &self.columns {
-                                Some(cols) if !cols.contains(&col) => (col, val),
-                                _ => (
-                                    col,
-                                    match process_cell(val, self.display_as_filesizes, span) {
-                                        Ok(val) => val,
-                                        Err(err) => Value::error(err, span),
-                                    },
-                                ),
-                            })
-                            .collect(),
-                        span,
-                    )),
-                    val => match process_cell(val, self.display_as_filesizes, self.span) {
-                        Ok(val) => Some(val),
-                        Err(err) => Some(Value::error(err, self.span)),
-                    },
-                }
-            }
-            None => None,
+impl IntoValue {
+    // TODO: remove this method after deprecation phase
+    // This is a major hack to get the `update cell {detect type}` call possible without writing to
+    // much code that will be thrown away anyway.
+    pub fn add_deprecated_call(engine_state: &mut EngineState) {
+        let code = b"update cells {detect type}";
+        let mut working_set = StateWorkingSet::new(engine_state);
+        let block = nu_parser::parse(
+            &mut working_set,
+            Some("`into value` inner redirect"),
+            code,
+            false,
+        );
+        debug_assert!(
+            working_set.parse_errors.is_empty(),
+            "parsing `update cells {{detect type}}` errored"
+        );
+        debug_assert!(
+            working_set.compile_errors.is_empty(),
+            "compiling `update cells {{detect type}}` errored"
+        );
+        let block_id = working_set.add_block(block);
+        if engine_state.merge_delta(working_set.delta).is_err() {
+            log::error!("could not merge delta for deprecated redirect block of `into value`");
+            return;
         }
-    }
-}
 
-// This function will check each cell to see if it matches a regular expression
-// for a particular datatype. If it does, it will convert the cell to that datatype.
-fn process_cell(val: Value, display_as_filesizes: bool, span: Span) -> Result<Value, ShellError> {
-    // step 1: convert value to string
-    let val_str = val.coerce_str().unwrap_or_default();
-
-    // step 2: bounce string up against regexes
-    if BOOLEAN_RE.is_match(&val_str) {
-        let bval = val_str
-            .parse::<bool>()
-            .map_err(|_| ShellError::CantConvert {
-                to_type: "string".to_string(),
-                from_type: "bool".to_string(),
-                span,
-                help: Some(format!(
-                    r#""{val_str}" does not represent a valid boolean value"#
-                )),
-            })?;
-
-        Ok(Value::bool(bval, span))
-    } else if FLOAT_RE.is_match(&val_str) {
-        let fval = val_str
-            .parse::<f64>()
-            .map_err(|_| ShellError::CantConvert {
-                to_type: "string".to_string(),
-                from_type: "float".to_string(),
-                span,
-                help: Some(format!(
-                    r#""{val_str}" does not represent a valid floating point value"#
-                )),
-            })?;
-
-        Ok(Value::float(fval, span))
-    } else if INTEGER_RE.is_match(&val_str) {
-        let ival = val_str
-            .parse::<i64>()
-            .map_err(|_| ShellError::CantConvert {
-                to_type: "string".to_string(),
-                from_type: "int".to_string(),
-                span,
-                help: Some(format!(
-                    r#""{val_str}" does not represent a valid integer value"#
-                )),
-            })?;
-
-        if display_as_filesizes {
-            Ok(Value::filesize(ival, span))
-        } else {
-            Ok(Value::int(ival, span))
+        if DEPRECATED_REDIRECT_BLOCK_ID.set(block_id).is_err() {
+            log::error!("could not set block id for deprecated redirect block of `into value`");
         }
-    } else if INTEGER_WITH_DELIMS_RE.is_match(&val_str) {
-        let mut val_str = val_str.into_owned();
-        val_str.retain(|x| !['_', ','].contains(&x));
-
-        let ival = val_str
-            .parse::<i64>()
-            .map_err(|_| ShellError::CantConvert {
-                to_type: "string".to_string(),
-                from_type: "int".to_string(),
-                span,
-                help: Some(format!(
-                    r#""{val_str}" does not represent a valid integer value"#
-                )),
-            })?;
-
-        if display_as_filesizes {
-            Ok(Value::filesize(ival, span))
-        } else {
-            Ok(Value::int(ival, span))
-        }
-    } else if DATETIME_DMY_RE.is_match(&val_str) {
-        let dt = parse_date_from_string(&val_str, span).map_err(|_| ShellError::CantConvert {
-            to_type: "date".to_string(),
-            from_type: "string".to_string(),
-            span,
-            help: Some(format!(
-                r#""{val_str}" does not represent a valid DATETIME_MDY_RE value"#
-            )),
-        })?;
-
-        Ok(Value::date(dt, span))
-    } else if DATETIME_YMD_RE.is_match(&val_str) {
-        let dt = parse_date_from_string(&val_str, span).map_err(|_| ShellError::CantConvert {
-            to_type: "date".to_string(),
-            from_type: "string".to_string(),
-            span,
-            help: Some(format!(
-                r#""{val_str}" does not represent a valid DATETIME_YMD_RE value"#
-            )),
-        })?;
-
-        Ok(Value::date(dt, span))
-    } else if DATETIME_YMDZ_RE.is_match(&val_str) {
-        let dt = parse_date_from_string(&val_str, span).map_err(|_| ShellError::CantConvert {
-            to_type: "date".to_string(),
-            from_type: "string".to_string(),
-            span,
-            help: Some(format!(
-                r#""{val_str}" does not represent a valid DATETIME_YMDZ_RE value"#
-            )),
-        })?;
-
-        Ok(Value::date(dt, span))
-    } else {
-        // If we don't know what it is, just return whatever it was passed in as
-        Ok(val)
-    }
-}
-
-// region: datatype regexes
-const DATETIME_DMY_PATTERN: &str = r#"(?x)
-        ^
-        ['"]?                        # optional quotes
-        (?:\d{1,2})                  # day
-        [-/]                         # separator
-        (?P<month>[01]?\d{1})        # month
-        [-/]                         # separator
-        (?:\d{4,})                   # year
-        (?:
-            [T\ ]                    # separator
-            (?:\d{2})                # hour
-            :?                       # separator
-            (?:\d{2})                # minute
-            (?:
-                :?                   # separator
-                (?:\d{2})            # second
-                (?:
-                    \.(?:\d{1,9})    # subsecond
-                )?
-            )?
-        )?
-        ['"]?                        # optional quotes
-        $
-        "#;
-
-static DATETIME_DMY_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(DATETIME_DMY_PATTERN).expect("datetime_dmy_pattern should be valid"));
-const DATETIME_YMD_PATTERN: &str = r#"(?x)
-        ^
-        ['"]?                      # optional quotes
-        (?:\d{4,})                 # year
-        [-/]                       # separator
-        (?P<month>[01]?\d{1})      # month
-        [-/]                       # separator
-        (?:\d{1,2})                # day
-        (?:
-            [T\ ]                  # separator
-            (?:\d{2})              # hour
-            :?                     # separator
-            (?:\d{2})              # minute
-            (?:
-                :?                 # separator
-                (?:\d{2})          # seconds
-                (?:
-                    \.(?:\d{1,9})  # subsecond
-                )?
-            )?
-        )?
-        ['"]?                      # optional quotes
-        $
-        "#;
-static DATETIME_YMD_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(DATETIME_YMD_PATTERN).expect("datetime_ymd_pattern should be valid"));
-//2023-03-24 16:44:17.865147299 -05:00
-const DATETIME_YMDZ_PATTERN: &str = r#"(?x)
-        ^
-        ['"]?                  # optional quotes
-        (?:\d{4,})             # year
-        [-/]                   # separator
-        (?P<month>[01]?\d{1})  # month
-        [-/]                   # separator
-        (?:\d{1,2})            # day
-        [T\ ]                  # separator
-        (?:\d{2})              # hour
-        :?                     # separator
-        (?:\d{2})              # minute
-        (?:
-            :?                 # separator
-            (?:\d{2})          # second
-            (?:
-                \.(?:\d{1,9})  # subsecond
-            )?
-        )?
-        \s?                    # optional space
-        (?:
-            # offset (e.g. +01:00)
-            [+-](?:\d{2})
-            :?
-            (?:\d{2})
-            # or Zulu suffix
-            |Z
-        )
-        ['"]?                  # optional quotes
-        $
-        "#;
-static DATETIME_YMDZ_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(DATETIME_YMDZ_PATTERN).expect("datetime_ymdz_pattern should be valid"));
-
-static FLOAT_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*[-+]?((\d*\.\d+)([eE][-+]?\d+)?|inf|NaN|(\d+)[eE][-+]?\d+|\d+\.)$")
-        .expect("float pattern should be valid")
-});
-
-static INTEGER_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^\s*-?(\d+)$").expect("integer pattern should be valid"));
-
-static INTEGER_WITH_DELIMS_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*-?(\d{1,3}([,_]\d{3})+)$")
-        .expect("integer with delimiters pattern should be valid")
-});
-
-static BOOLEAN_RE: Lazy<Regex> = Lazy::new(|| {
-    RegexBuilder::new(r"^\s*(true)$|^(false)$")
-        .case_insensitive(true)
-        .build()
-        .expect("boolean pattern should be valid")
-});
-// endregion:
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[test]
-    fn test_examples() {
-        use crate::test_examples;
-
-        test_examples(IntoValue {})
-    }
-
-    #[test]
-    fn test_float_parse() {
-        // The regex should work on all these but nushell's float parser is more strict
-        assert!(FLOAT_RE.is_match("0.1"));
-        assert!(FLOAT_RE.is_match("3.0"));
-        assert!(FLOAT_RE.is_match("3.00001"));
-        assert!(FLOAT_RE.is_match("-9.9990e-003"));
-        assert!(FLOAT_RE.is_match("9.9990e+003"));
-        assert!(FLOAT_RE.is_match("9.9990E+003"));
-        assert!(FLOAT_RE.is_match("9.9990E+003"));
-        assert!(FLOAT_RE.is_match(".5"));
-        assert!(FLOAT_RE.is_match("2.5E-10"));
-        assert!(FLOAT_RE.is_match("2.5e10"));
-        assert!(FLOAT_RE.is_match("NaN"));
-        assert!(FLOAT_RE.is_match("-NaN"));
-        assert!(FLOAT_RE.is_match("-inf"));
-        assert!(FLOAT_RE.is_match("inf"));
-        assert!(FLOAT_RE.is_match("-7e-05"));
-        assert!(FLOAT_RE.is_match("7e-05"));
-        assert!(FLOAT_RE.is_match("+7e+05"));
-    }
-
-    #[test]
-    fn test_int_parse() {
-        assert!(INTEGER_RE.is_match("0"));
-        assert!(INTEGER_RE.is_match("1"));
-        assert!(INTEGER_RE.is_match("10"));
-        assert!(INTEGER_RE.is_match("100"));
-        assert!(INTEGER_RE.is_match("1000"));
-        assert!(INTEGER_RE.is_match("10000"));
-        assert!(INTEGER_RE.is_match("100000"));
-        assert!(INTEGER_RE.is_match("1000000"));
-        assert!(INTEGER_RE.is_match("10000000"));
-        assert!(INTEGER_RE.is_match("100000000"));
-        assert!(INTEGER_RE.is_match("1000000000"));
-        assert!(INTEGER_RE.is_match("10000000000"));
-        assert!(INTEGER_RE.is_match("100000000000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("1_000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("10_000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("100_000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("1_000_000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("10_000_000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("100_000_000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("1_000_000_000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("10_000_000_000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("100_000_000_000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("1,000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("10,000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("100,000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("1,000,000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("10,000,000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("100,000,000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("1,000,000,000"));
-        assert!(INTEGER_WITH_DELIMS_RE.is_match("10,000,000,000"));
-    }
-
-    #[test]
-    fn test_bool_parse() {
-        assert!(BOOLEAN_RE.is_match("true"));
-        assert!(BOOLEAN_RE.is_match("false"));
-        assert!(!BOOLEAN_RE.is_match("1"));
-        assert!(!BOOLEAN_RE.is_match("0"));
-    }
-
-    #[test]
-    fn test_datetime_ymdz_pattern() {
-        assert!(DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00Z"));
-        assert!(DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00.123456789Z"));
-        assert!(DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00+01:00"));
-        assert!(DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00.123456789+01:00"));
-        assert!(DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00-01:00"));
-        assert!(DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00.123456789-01:00"));
-        assert!(DATETIME_YMDZ_RE.is_match("'2022-01-01T00:00:00Z'"));
-
-        assert!(!DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00"));
-        assert!(!DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00."));
-        assert!(!DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00.123456789"));
-        assert!(!DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00+01"));
-        assert!(!DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00+01:0"));
-        assert!(!DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00+1:00"));
-        assert!(!DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00.123456789+01"));
-        assert!(!DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00.123456789+01:0"));
-        assert!(!DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00.123456789+1:00"));
-        assert!(!DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00-01"));
-        assert!(!DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00-01:0"));
-        assert!(!DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00-1:00"));
-        assert!(!DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00.123456789-01"));
-        assert!(!DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00.123456789-01:0"));
-        assert!(!DATETIME_YMDZ_RE.is_match("2022-01-01T00:00:00.123456789-1:00"));
-    }
-
-    #[test]
-    fn test_datetime_ymd_pattern() {
-        assert!(DATETIME_YMD_RE.is_match("2022-01-01"));
-        assert!(DATETIME_YMD_RE.is_match("2022/01/01"));
-        assert!(DATETIME_YMD_RE.is_match("2022-01-01T00:00:00"));
-        assert!(DATETIME_YMD_RE.is_match("2022-01-01T00:00:00.000000000"));
-        assert!(DATETIME_YMD_RE.is_match("'2022-01-01'"));
-
-        // The regex isn't this specific, but it would be nice if it were
-        // assert!(!DATETIME_YMD_RE.is_match("2022-13-01"));
-        // assert!(!DATETIME_YMD_RE.is_match("2022-01-32"));
-        // assert!(!DATETIME_YMD_RE.is_match("2022-01-01T24:00:00"));
-        // assert!(!DATETIME_YMD_RE.is_match("2022-01-01T00:60:00"));
-        // assert!(!DATETIME_YMD_RE.is_match("2022-01-01T00:00:60"));
-        assert!(!DATETIME_YMD_RE.is_match("2022-01-01T00:00:00.0000000000"));
-    }
-
-    #[test]
-    fn test_datetime_dmy_pattern() {
-        assert!(DATETIME_DMY_RE.is_match("31-12-2021"));
-        assert!(DATETIME_DMY_RE.is_match("01/01/2022"));
-        assert!(DATETIME_DMY_RE.is_match("15-06-2023 12:30"));
-        assert!(!DATETIME_DMY_RE.is_match("2022-13-01"));
-        assert!(!DATETIME_DMY_RE.is_match("2022-01-32"));
-        assert!(!DATETIME_DMY_RE.is_match("2022-01-01 24:00"));
     }
 }

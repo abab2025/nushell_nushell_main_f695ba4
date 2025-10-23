@@ -1,7 +1,4 @@
-use nu_engine::CallExt;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{Category, Example, PipelineData, ShellError, Signature, SyntaxShape, Type};
+use nu_engine::command_prelude::*;
 
 #[derive(Clone)]
 pub struct Panic;
@@ -11,17 +8,23 @@ impl Command for Panic {
         "panic"
     }
 
-    fn usage(&self) -> &str {
-        "Executes a rust panic, useful only for testing."
+    fn description(&self) -> &str {
+        "Causes nushell to panic."
+    }
+
+    fn search_terms(&self) -> Vec<&str> {
+        vec!["crash", "throw"]
     }
 
     fn signature(&self) -> nu_protocol::Signature {
         Signature::build("panic")
-            .input_output_types(vec![(Type::Nothing, Type::Table(vec![]))])
-            // LsGlobPattern is similar to string, it won't auto-expand
-            // and we use it to track if the user input is quoted.
-            .optional("msg", SyntaxShape::String, "The glob pattern to use.")
-            .category(Category::Experimental)
+            .input_output_types(vec![(Type::Nothing, Type::Nothing)])
+            .optional(
+                "msg",
+                SyntaxShape::String,
+                "The custom message for the panic.",
+            )
+            .category(Category::Debug)
     }
 
     fn run(
@@ -37,7 +40,11 @@ impl Command for Panic {
         panic!("{}", maybe_msg)
     }
 
-    fn examples(&self) -> Vec<Example> {
-        vec![]
+    fn examples(&self) -> Vec<Example<'_>> {
+        vec![Example {
+            description: "Panic with a custom message",
+            example: "panic 'This is a custom panic message'",
+            result: None,
+        }]
     }
 }

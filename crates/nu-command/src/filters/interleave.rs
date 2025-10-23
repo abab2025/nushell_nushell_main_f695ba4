@@ -1,12 +1,6 @@
+use nu_engine::{ClosureEvalOnce, command_prelude::*};
+use nu_protocol::{engine::Closure, shell_error::io::IoError};
 use std::{sync::mpsc, thread};
-
-use nu_engine::{get_eval_block_with_early_return, CallExt};
-use nu_protocol::{
-    ast::Call,
-    engine::{Closure, Command, EngineState, Stack},
-    Category, Example, IntoInterruptiblePipelineData, PipelineData, ShellError, Signature,
-    SyntaxShape, Type, Value,
-};
 
 #[derive(Clone)]
 pub struct Interleave;
@@ -16,11 +10,11 @@ impl Command for Interleave {
         "interleave"
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Read multiple streams in parallel and combine them into one stream."
     }
 
-    fn extra_usage(&self) -> &str {
+    fn extra_description(&self) -> &str {
         r#"This combinator is useful for reading output from multiple commands.
 
 If input is provided to `interleave`, the input will be combined with the
@@ -58,7 +52,7 @@ using `zip { ... } | flatten` instead."#
             .category(Category::Filters)
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 example: "seq 1 50 | wrap a | interleave { seq 1 50 | wrap b }",
@@ -112,30 +106,21 @@ interleave
         call: &Call,
         input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
+        let head = call.head;
+        let closures: Vec<Closure> = call.rest(engine_state, stack, 0)?;
         let buffer_size: usize = call
             .get_flag(engine_state, stack, "buffer-size")?
             .unwrap_or(0);
-        let (tx, rx) = mpsc::sync_channel(buffer_size);
 
-        let closures: Vec<Closure> = call.rest(engine_state, stack, 0)?;
-        let eval_block_with_early_return = get_eval_block_with_early_return(engine_state);
+        let (tx, rx) = mpsc::sync_channel(buffer_size);
 
         // Spawn the threads for the input and closure outputs
         (!input.is_nothing())
             .then(|| Ok(input))
             .into_iter()
             .chain(closures.into_iter().map(|closure| {
-                // Evaluate the closure on this thread
-                let block = engine_state.get_block(closure.block_id);
-                let mut stack = stack.captures_to_stack(closure.captures);
-                eval_block_with_early_return(
-                    engine_state,
-                    &mut stack,
-                    block,
-                    PipelineData::Empty,
-                    true,
-                    false,
-                )
+                ClosureEvalOnce::new(engine_state, stack, closure)
+                    .run_with_input(PipelineData::empty())
             }))
             .try_for_each(|stream| {
                 stream.and_then(|stream| {
@@ -152,17 +137,14 @@ interleave
                             }
                         })
                         .map(|_| ())
-                        .map_err(|err| ShellError::IOErrorSpanned {
-                            msg: err.to_string(),
-                            span: call.head,
-                        })
+                        .map_err(|err| IoError::new(err, head, None).into())
                 })
             })?;
 
         // Now that threads are writing to the channel, we just return it as a stream
         Ok(rx
             .into_iter()
-            .into_pipeline_data(engine_state.ctrlc.clone()))
+            .into_pipeline_data(head, engine_state.signals().clone()))
     }
 }
 

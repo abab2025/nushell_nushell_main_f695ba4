@@ -1,16 +1,12 @@
 use crate::formats::nu_xml_format::{COLUMN_ATTRS_NAME, COLUMN_CONTENT_NAME, COLUMN_TAG_NAME};
 use indexmap::IndexMap;
-use nu_engine::CallExt;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, IntoPipelineData, PipelineData, Record, ShellError, Signature, Span,
-    Spanned, SyntaxShape, Type, Value,
+use nu_engine::command_prelude::*;
+
+use quick_xml::{
+    escape,
+    events::{BytesEnd, BytesPI, BytesStart, BytesText, Event},
 };
-use quick_xml::escape;
-use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
-use std::borrow::Cow;
-use std::io::Cursor;
+use std::{borrow::Cow, io::Cursor};
 
 #[derive(Clone)]
 pub struct ToXml;
@@ -22,7 +18,7 @@ impl Command for ToXml {
 
     fn signature(&self) -> Signature {
         Signature::build("to xml")
-            .input_output_types(vec![(Type::Record(vec![]), Type::String)])
+            .input_output_types(vec![(Type::record(), Type::String)])
             .named(
                 "indent",
                 SyntaxShape::Int,
@@ -42,7 +38,7 @@ impl Command for ToXml {
             .category(Category::Formats)
     }
 
-    fn extra_usage(&self) -> &str {
+    fn extra_description(&self) -> &str {
         r#"Every XML entry is represented via a record with tag, attribute and content fields.
 To represent different types of entries different values must be written to this fields:
 1. Tag entry: `{tag: <tag name> attributes: {<attr name>: "<string value>" ...} content: [<entries>]}`
@@ -53,7 +49,7 @@ To represent different types of entries different values must be written to this
 Additionally any field which is: empty record, empty list or null, can be omitted."#
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Outputs an XML string representing the contents of this table",
@@ -79,21 +75,17 @@ Additionally any field which is: empty record, empty list or null, can be omitte
             Example {
                 description: "Produce less escaping sequences in resulting xml",
                 example: r#"{tag: note attributes: {a: "'qwe'\\"} content: ["\"'"]} | to xml --partial-escape"#,
-                result: Some(Value::test_string(
-                    r#"<note a="'qwe'\">"'</note>"#
-                ))
+                result: Some(Value::test_string(r#"<note a="'qwe'\">"'</note>"#)),
             },
             Example {
                 description: "Save space using self-closed tags",
                 example: r#"{tag: root content: [[tag]; [a] [b] [c]]} | to xml --self-closed"#,
-                result: Some(Value::test_string(
-                    r#"<root><a/><b/><c/></root>"#
-                ))
-            }
+                result: Some(Value::test_string(r#"<root><a/><b/><c/></root>"#)),
+            },
         ]
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Convert special record structure into .xml text."
     }
 
@@ -136,7 +128,11 @@ impl Job {
     }
 
     fn run(mut self, input: PipelineData, head: Span) -> Result<PipelineData, ShellError> {
-        let value = input.into_value(head);
+        let metadata = input
+            .metadata()
+            .unwrap_or_default()
+            .with_content_type(Some("application/xml".into()));
+        let value = input.into_value(head)?;
 
         self.write_xml_entry(value, true).and_then(|_| {
             let b = self.writer.into_inner().into_inner();
@@ -145,7 +141,7 @@ impl Job {
             } else {
                 return Err(ShellError::NonUtf8 { span: head });
             };
-            Ok(Value::string(s, head).into_pipeline_data())
+            Ok(Value::string(s, head).into_pipeline_data_with_metadata(Some(metadata)))
         })
     }
 
@@ -163,13 +159,13 @@ impl Job {
         }
     }
 
-    fn partial_escape_attribute(raw: &str) -> Cow<[u8]> {
+    fn partial_escape_attribute(raw: &str) -> Cow<'_, [u8]> {
         let bytes = raw.as_bytes();
         let mut escaped: Vec<u8> = Vec::new();
         let mut iter = bytes.iter().enumerate();
         let mut pos = 0;
         while let Some((new_pos, byte)) =
-            iter.find(|(_, &ch)| matches!(ch, b'<' | b'>' | b'&' | b'"'))
+            iter.find(|(_, ch)| matches!(ch, b'<' | b'>' | b'&' | b'"'))
         {
             escaped.extend_from_slice(&bytes[pos..new_pos]);
             match byte {
@@ -210,14 +206,13 @@ impl Job {
         if let Value::Record { val: record, .. } = &entry {
             if let Some(bad_column) = Self::find_invalid_column(record) {
                 return Err(ShellError::CantConvert {
-                to_type: "XML".into(),
-                from_type: "record".into(),
-                span: entry_span,
-                help: Some(format!(
-                    "Invalid column \"{}\" in xml entry. Only \"{}\", \"{}\" and \"{}\" are permitted",
-                    bad_column, COLUMN_TAG_NAME, COLUMN_ATTRS_NAME, COLUMN_CONTENT_NAME
-                )),
-            });
+                    to_type: "XML".into(),
+                    from_type: "record".into(),
+                    span: entry_span,
+                    help: Some(format!(
+                        "Invalid column \"{bad_column}\" in xml entry. Only \"{COLUMN_TAG_NAME}\", \"{COLUMN_ATTRS_NAME}\" and \"{COLUMN_CONTENT_NAME}\" are permitted"
+                    )),
+                });
             }
             // If key is not found it is assumed to be nothing. This way
             // user can write a tag like {tag: a content: [...]} instead
@@ -273,8 +268,7 @@ impl Job {
     fn find_invalid_column(record: &Record) -> Option<&String> {
         const VALID_COLS: [&str; 3] = [COLUMN_TAG_NAME, COLUMN_ATTRS_NAME, COLUMN_CONTENT_NAME];
         record
-            .cols
-            .iter()
+            .columns()
             .find(|col| !VALID_COLS.contains(&col.as_str()))
     }
 
@@ -305,7 +299,7 @@ impl Job {
             if top_level {
                 return Err(ShellError::CantConvert {
                     to_type: "XML".into(),
-                    from_type: Type::Record(vec![]).to_string(),
+                    from_type: Type::record().to_string(),
                     span: entry_span,
                     help: Some("PIs can not be a root element of document".into()),
                 });
@@ -317,7 +311,7 @@ impl Job {
                 _ => {
                     return Err(ShellError::CantConvert {
                         to_type: "XML".into(),
-                        from_type: Type::Record(vec![]).to_string(),
+                        from_type: Type::record().to_string(),
                         span: content.span(),
                         help: Some("PI content expected to be a string".into()),
                     });
@@ -327,10 +321,10 @@ impl Job {
             self.write_processing_instruction(entry_span, tag, attrs, content)
         } else {
             // Allow tag to have no attributes or content for short hand input
-            // alternatives like {tag: a attributes: {} content: []}, {tag: a attribbutes: null
+            // alternatives like {tag: a attributes: {} content: []}, {tag: a attributes: null
             // content: null}, {tag: a}. See to_xml_entry for more
             let attrs = match attrs {
-                Value::Record { val, .. } => val,
+                Value::Record { val, .. } => val.into_owned(),
                 Value::Nothing { .. } => Record::new(),
                 _ => {
                     return Err(ShellError::CantConvert {
@@ -374,7 +368,7 @@ impl Job {
                     .write_event(Event::Comment(comment_content))
                     .map_err(|_| ShellError::CantConvert {
                         to_type: "XML".to_string(),
-                        from_type: Type::Record(vec![]).to_string(),
+                        from_type: Type::record().to_string(),
                         span: entry_span,
                         help: Some("Failure writing comment to xml".into()),
                     })
@@ -398,22 +392,22 @@ impl Job {
         if !matches!(attrs, Value::Nothing { .. }) {
             return Err(ShellError::CantConvert {
                 to_type: "XML".into(),
-                from_type: Type::Record(vec![]).to_string(),
+                from_type: Type::record().to_string(),
                 span: entry_span,
                 help: Some("PIs do not have attributes".into()),
             });
         }
 
-        let content_text = format!("{} {}", tag, content);
+        let content_text = format!("{tag} {content}");
         // PI content must NOT be escaped
         // https://www.w3.org/TR/xml/#sec-pi
-        let pi_content = BytesText::from_escaped(content_text.as_str());
+        let pi_content = BytesPI::new(content_text.as_str());
 
         self.writer
             .write_event(Event::PI(pi_content))
             .map_err(|_| ShellError::CantConvert {
                 to_type: "XML".to_string(),
-                from_type: Type::Record(vec![]).to_string(),
+                from_type: Type::record().to_string(),
                 span: entry_span,
                 help: Some("Failure writing PI to xml".into()),
             })
@@ -430,11 +424,10 @@ impl Job {
         if tag.starts_with('!') || tag.starts_with('?') {
             return Err(ShellError::CantConvert {
                 to_type: "XML".to_string(),
-                from_type: Type::Record(vec![]).to_string(),
+                from_type: Type::record().to_string(),
                 span: tag_span,
                 help: Some(format!(
-                    "Incorrect tag name {}, tag name can not start with ! or ?",
-                    tag
+                    "Incorrect tag name {tag}, tag name can not start with ! or ?"
                 )),
             });
         }
@@ -453,7 +446,7 @@ impl Job {
             .write_event(open_tag_event)
             .map_err(|_| ShellError::CantConvert {
                 to_type: "XML".to_string(),
-                from_type: Type::Record(vec![]).to_string(),
+                from_type: Type::record().to_string(),
                 span: entry_span,
                 help: Some("Failure writing tag to xml".into()),
             })?;
@@ -468,7 +461,7 @@ impl Job {
                 .write_event(close_tag_event)
                 .map_err(|_| ShellError::CantConvert {
                     to_type: "XML".to_string(),
-                    from_type: Type::Record(vec![]).to_string(),
+                    from_type: Type::record().to_string(),
                     span: entry_span,
                     help: Some("Failure writing tag to xml".into()),
                 })?;
@@ -513,6 +506,10 @@ impl Job {
 
 #[cfg(test)]
 mod test {
+    use nu_cmd_lang::eval_pipeline_without_terminal_expression;
+
+    use crate::{Get, Metadata};
+
     use super::*;
 
     #[test]
@@ -520,5 +517,36 @@ mod test {
         use crate::test_examples;
 
         test_examples(ToXml {})
+    }
+
+    #[test]
+    fn test_content_type_metadata() {
+        let mut engine_state = Box::new(EngineState::new());
+        let delta = {
+            // Base functions that are needed for testing
+            // Try to keep this working set small to keep tests running as fast as possible
+            let mut working_set = StateWorkingSet::new(&engine_state);
+
+            working_set.add_decl(Box::new(ToXml {}));
+            working_set.add_decl(Box::new(Metadata {}));
+            working_set.add_decl(Box::new(Get {}));
+
+            working_set.render()
+        };
+
+        engine_state
+            .merge_delta(delta)
+            .expect("Error merging delta");
+
+        let cmd = "{tag: note attributes: {} content : [{tag: remember attributes: {} content : [{tag: null attributes: null content : Event}]}]} | to xml | metadata | get content_type | $in";
+        let result = eval_pipeline_without_terminal_expression(
+            cmd,
+            std::env::temp_dir().as_ref(),
+            &mut engine_state,
+        );
+        assert_eq!(
+            Value::test_string("application/xml"),
+            result.expect("There should be a result")
+        );
     }
 }

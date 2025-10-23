@@ -1,15 +1,12 @@
-use std::path::Path;
-
-use nu_engine::env::{current_dir_str, current_dir_str_const};
-use nu_engine::CallExt;
-use nu_path::{canonicalize_with, expand_path_with};
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{EngineState, Stack, StateWorkingSet};
-use nu_protocol::{
-    engine::Command, Category, Example, PipelineData, ShellError, Signature, Span, Type, Value,
-};
-
 use super::PathSubcommandArguments;
+#[allow(deprecated)]
+use nu_engine::{
+    command_prelude::*,
+    env::{current_dir_str, current_dir_str_const},
+};
+use nu_path::{canonicalize_with, expand_path_with};
+use nu_protocol::engine::StateWorkingSet;
+use std::path::Path;
 
 struct Arguments {
     strict: bool,
@@ -20,9 +17,9 @@ struct Arguments {
 impl PathSubcommandArguments for Arguments {}
 
 #[derive(Clone)]
-pub struct SubCommand;
+pub struct PathExpand;
 
-impl Command for SubCommand {
+impl Command for PathExpand {
     fn name(&self) -> &str {
         "path expand"
     }
@@ -45,7 +42,7 @@ impl Command for SubCommand {
             .category(Category::Path)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Try to expand a path to its absolute form."
     }
 
@@ -61,18 +58,19 @@ impl Command for SubCommand {
         input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
         let head = call.head;
+        #[allow(deprecated)]
         let args = Arguments {
             strict: call.has_flag(engine_state, stack, "strict")?,
             cwd: current_dir_str(engine_state, stack)?,
             not_follow_symlink: call.has_flag(engine_state, stack, "no-symlink")?,
         };
         // This doesn't match explicit nulls
-        if matches!(input, PipelineData::Empty) {
+        if let PipelineData::Empty = input {
             return Err(ShellError::PipelineEmpty { dst_span: head });
         }
         input.map(
             move |value| super::operate(&expand, &args, value, head),
-            engine_state.ctrlc.clone(),
+            engine_state.signals(),
         )
     }
 
@@ -83,23 +81,24 @@ impl Command for SubCommand {
         input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
         let head = call.head;
+        #[allow(deprecated)]
         let args = Arguments {
             strict: call.has_flag_const(working_set, "strict")?,
             cwd: current_dir_str_const(working_set)?,
             not_follow_symlink: call.has_flag_const(working_set, "no-symlink")?,
         };
         // This doesn't match explicit nulls
-        if matches!(input, PipelineData::Empty) {
+        if let PipelineData::Empty = input {
             return Err(ShellError::PipelineEmpty { dst_span: head });
         }
         input.map(
             move |value| super::operate(&expand, &args, value, head),
-            working_set.permanent().ctrlc.clone(),
+            working_set.permanent().signals(),
         )
     }
 
     #[cfg(windows)]
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Expand an absolute path",
@@ -123,7 +122,7 @@ impl Command for SubCommand {
     }
 
     #[cfg(not(windows))]
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Expand an absolute path",
@@ -152,7 +151,10 @@ fn expand(path: &Path, span: Span, args: &Arguments) -> Value {
         match canonicalize_with(path, &args.cwd) {
             Ok(p) => {
                 if args.not_follow_symlink {
-                    Value::string(expand_path_with(path, &args.cwd).to_string_lossy(), span)
+                    Value::string(
+                        expand_path_with(path, &args.cwd, true).to_string_lossy(),
+                        span,
+                    )
                 } else {
                     Value::string(p.to_string_lossy(), span)
                 }
@@ -171,12 +173,18 @@ fn expand(path: &Path, span: Span, args: &Arguments) -> Value {
             ),
         }
     } else if args.not_follow_symlink {
-        Value::string(expand_path_with(path, &args.cwd).to_string_lossy(), span)
+        Value::string(
+            expand_path_with(path, &args.cwd, true).to_string_lossy(),
+            span,
+        )
     } else {
         canonicalize_with(path, &args.cwd)
             .map(|p| Value::string(p.to_string_lossy(), span))
             .unwrap_or_else(|_| {
-                Value::string(expand_path_with(path, &args.cwd).to_string_lossy(), span)
+                Value::string(
+                    expand_path_with(path, &args.cwd, true).to_string_lossy(),
+                    span,
+                )
             })
     }
 }
@@ -189,6 +197,6 @@ mod tests {
     fn test_examples() {
         use crate::test_examples;
 
-        test_examples(SubCommand {})
+        test_examples(PathExpand {})
     }
 }

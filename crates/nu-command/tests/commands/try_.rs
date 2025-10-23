@@ -44,6 +44,77 @@ fn loop_try_break_should_be_successful() {
 }
 
 #[test]
+fn loop_try_break_should_pop_error_handlers() {
+    let output = nu!(r#"
+    do {
+        loop {
+            try {
+                break
+            } catch {
+                print 'jumped to catch block'
+                return
+            }
+        }
+        error make -u {msg: "success"}
+    }
+    "#);
+
+    assert!(!output.status.success(), "error was caught");
+    assert!(output.err.contains("success"));
+}
+
+#[test]
+fn loop_nested_try_break_should_pop_error_handlers() {
+    let output = nu!(r#"
+    do {
+        loop {
+            try {
+                try {
+                    break
+                } catch {
+                    print 'jumped to inner catch block'
+                    return
+                }
+            } catch {
+                print 'jumped to outer catch block'
+                return
+            }
+        }
+        error make -u {msg: "success"}
+    }
+    "#);
+
+    assert!(!output.status.success(), "error was caught");
+    assert!(output.err.contains("success"));
+}
+
+#[test]
+fn loop_try_continue_should_pop_error_handlers() {
+    let output = nu!(r#"
+    do {
+        mut error = false
+
+        loop {
+            if $error {
+                error make -u {msg: "success"}
+            }
+
+            try {
+                $error = true
+                continue
+            } catch {
+                print 'jumped to catch block'
+                return
+            }
+        }
+    }
+    "#);
+
+    assert!(!output.status.success(), "error was caught");
+    assert!(output.err.contains("success"));
+}
+
+#[test]
 fn loop_catch_break_should_show_failed() {
     let output = nu!("loop {
             try { invalid 1;
@@ -82,6 +153,14 @@ fn catch_block_can_use_error_object() {
     assert_eq!(output.out, "Division by zero.")
 }
 
+#[test]
+fn catch_input_type_mismatch_and_rethrow() {
+    let actual = nu!(
+        "let x: any = 1; try { $x | get 1 } catch {|err| error make { msg: ($err | get msg) } }"
+    );
+    assert!(actual.err.contains("Input type not supported"));
+}
+
 // This test is disabled on Windows because they cause a stack overflow in CI (but not locally!).
 // For reasons we don't understand, the Windows CI runners are prone to stack overflow.
 // TODO: investigate so we can enable on Windows
@@ -92,4 +171,57 @@ fn can_catch_infinite_recursion() {
             def bang [] { try { bang } catch { "Caught infinite recursion" } }; bang
         "#);
     assert_eq!(actual.out, "Caught infinite recursion");
+}
+
+#[test]
+fn exit_code_available_in_catch_env() {
+    let actual = nu!("try { nu -c 'exit 42' } catch { $env.LAST_EXIT_CODE }");
+    assert_eq!(actual.out, "42");
+}
+
+#[test]
+fn exit_code_available_in_catch() {
+    let actual = nu!("try { nu -c 'exit 42' } catch { |e| $e.exit_code }");
+    assert_eq!(actual.out, "42");
+}
+
+#[test]
+fn catches_exit_code_in_assignment() {
+    let actual = nu!("let x = try { nu -c 'exit 42' } catch { |e| $e.exit_code }; $x");
+    assert_eq!(actual.out, "42");
+}
+
+#[test]
+fn catches_exit_code_in_expr() {
+    let actual = nu!("print (try { nu -c 'exit 42' } catch { |e| $e.exit_code })");
+    assert_eq!(actual.out, "42");
+}
+
+#[test]
+fn prints_only_if_last_pipeline() {
+    let actual = nu!("try { 'should not print' }; 'last value'");
+    assert_eq!(actual.out, "last value");
+
+    let actual = nu!("try { ['should not print'] | every 1 }; 'last value'");
+    assert_eq!(actual.out, "last value");
+}
+
+#[test]
+fn get_error_columns() {
+    let actual = nu!(" try { non_existent_command } catch {|err| $err} | columns | to json -r");
+    assert_eq!(
+        actual.out,
+        "[\"msg\",\"debug\",\"raw\",\"rendered\",\"json\"]"
+    );
+}
+
+#[test]
+fn get_json_error() {
+    let actual = nu!(
+        "try { non_existent_command } catch {|err| $err} | get json | from json | update labels.span {{start: 0 end: 0}} | to json -r"
+    );
+    assert_eq!(
+        actual.out,
+        "{\"msg\":\"External command failed\",\"labels\":[{\"text\":\"Command `non_existent_command` not found\",\"span\":{\"start\":0,\"end\":0}}],\"code\":\"nu::shell::external_command\",\"url\":null,\"help\":\"`non_existent_command` is neither a Nushell built-in or a known external command\",\"inner\":[]}"
+    );
 }

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 #[test]
 fn empty_glob_pattern_triggers_error() {
     Playground::setup("glob_test_1", |dirs, sandbox| {
-        sandbox.with_files(vec![
+        sandbox.with_files(&[
             EmptyFile("yehuda.txt"),
             EmptyFile("jttxt"),
             EmptyFile("andres.txt"),
@@ -25,7 +25,7 @@ fn empty_glob_pattern_triggers_error() {
 #[test]
 fn nonempty_glob_lists_matching_paths() {
     Playground::setup("glob_sanity_star", |dirs, sandbox| {
-        sandbox.with_files(vec![
+        sandbox.with_files(&[
             EmptyFile("yehuda.txt"),
             EmptyFile("jttxt"),
             EmptyFile("andres.txt"),
@@ -43,13 +43,13 @@ fn nonempty_glob_lists_matching_paths() {
 #[test]
 fn glob_subdirs() {
     Playground::setup("glob_subdirs", |dirs, sandbox| {
-        sandbox.with_files(vec![
+        sandbox.with_files(&[
             EmptyFile("yehuda.txt"),
             EmptyFile("jttxt"),
             EmptyFile("andres.txt"),
         ]);
         sandbox.mkdir("children");
-        sandbox.within("children").with_files(vec![
+        sandbox.within("children").with_files(&[
             EmptyFile("timothy.txt"),
             EmptyFile("tiffany.txt"),
             EmptyFile("trish.txt"),
@@ -70,13 +70,13 @@ fn glob_subdirs() {
 #[test]
 fn glob_subdirs_ignore_dirs() {
     Playground::setup("glob_subdirs_ignore_directories", |dirs, sandbox| {
-        sandbox.with_files(vec![
+        sandbox.with_files(&[
             EmptyFile("yehuda.txt"),
             EmptyFile("jttxt"),
             EmptyFile("andres.txt"),
         ]);
         sandbox.mkdir("children");
-        sandbox.within("children").with_files(vec![
+        sandbox.within("children").with_files(&[
             EmptyFile("timothy.txt"),
             EmptyFile("tiffany.txt"),
             EmptyFile("trish.txt"),
@@ -97,13 +97,13 @@ fn glob_subdirs_ignore_dirs() {
 #[test]
 fn glob_ignore_files() {
     Playground::setup("glob_ignore_files", |dirs, sandbox| {
-        sandbox.with_files(vec![
+        sandbox.with_files(&[
             EmptyFile("yehuda.txt"),
             EmptyFile("jttxt"),
             EmptyFile("andres.txt"),
         ]);
         sandbox.mkdir("children");
-        sandbox.within("children").with_files(vec![
+        sandbox.within("children").with_files(&[
             EmptyFile("timothy.txt"),
             EmptyFile("tiffany.txt"),
             EmptyFile("trish.txt"),
@@ -153,8 +153,7 @@ fn glob_files_in_parent(
 
         let actual = nu!(
             cwd: working_directory,
-            r#"glob {} | sort | str join " ""#,
-            glob
+            format!(r#"glob {glob} | sort | str join " ""#)
         );
 
         let mut expected: Vec<String> = vec![];
@@ -170,6 +169,38 @@ fn glob_files_in_parent(
         let expected = expected
             .join(" ")
             .replace('/', std::path::MAIN_SEPARATOR_STR);
-        assert_eq!(actual.out, expected, "\n  test: {}", tag);
+        assert_eq!(actual.out, expected, "\n  test: {tag}");
     });
+}
+
+#[test]
+fn glob_follow_symlinks() {
+    Playground::setup("glob_follow_symlinks", |dirs, sandbox| {
+        // Create a directory with some files
+        sandbox.mkdir("target_dir");
+        sandbox
+            .within("target_dir")
+            .with_files(&[EmptyFile("target_file.txt")]);
+
+        let target_dir = dirs.test().join("target_dir");
+        let symlink_path = dirs.test().join("symlink_dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target_dir, &symlink_path).expect("Failed to create symlink");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(target_dir, &symlink_path)
+            .expect("Failed to create symlink");
+
+        // on some systems/filesystems, symlinks are followed by default
+        // on others (like Linux /sys), they aren't
+        // Test that with the --follow-symlinks flag, files are found for sure
+        let with_flag = nu!(
+            cwd: dirs.test(),
+            "glob 'symlink_dir/*.txt' --follow-symlinks | length",
+        );
+
+        assert_eq!(
+            with_flag.out, "1",
+            "Should find file with --follow-symlinks flag"
+        );
+    })
 }

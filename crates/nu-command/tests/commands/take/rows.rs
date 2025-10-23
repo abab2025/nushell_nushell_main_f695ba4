@@ -1,4 +1,4 @@
-use nu_test_support::{nu, pipeline};
+use nu_test_support::nu;
 
 #[test]
 fn rows() {
@@ -9,14 +9,14 @@ fn rows() {
          [Jason , 2],
          [Yehuda, 1]]"#;
 
-    let actual = nu!(pipeline(&format!(
+    let actual = nu!(format!(
         r#"
-                {sample}
-                | take 3
-                | get lucky_code
-                | math sum
-                "#
-    )));
+            {sample}
+            | take 3
+            | get lucky_code
+            | math sum
+        "#
+    ));
 
     assert_eq!(actual.out, "4");
 }
@@ -36,6 +36,20 @@ fn fails_on_string() {
 }
 
 #[test]
+fn takes_bytes() {
+    let actual = nu!("(0x[aa bb cc] | take 2) == 0x[aa bb]");
+
+    assert_eq!(actual.out, "true");
+}
+
+#[test]
+fn takes_bytes_from_stream() {
+    let actual = nu!("(1.. | each { 0x[aa bb cc] } | bytes collect | take 2) == 0x[aa bb]");
+
+    assert_eq!(actual.out, "true");
+}
+
+#[test]
 // covers a situation where `take` used to behave strangely on list<binary> input
 fn works_with_binary_list() {
     let actual = nu!(r#"
@@ -43,4 +57,14 @@ fn works_with_binary_list() {
         "#);
 
     assert_eq!(actual.out, "true");
+}
+
+#[test]
+fn takes_bytes_and_drops_content_type() {
+    let actual = nu!(format!(
+        "open {} | take 3 | metadata | get content_type? | describe",
+        file!(),
+    ));
+
+    assert_eq!(actual.out, "nothing");
 }

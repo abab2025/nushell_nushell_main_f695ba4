@@ -1,11 +1,5 @@
-use nu_cmd_base::input_handler::{operate, CmdArgument};
-use nu_engine::CallExt;
-use nu_protocol::{
-    ast::{Call, CellPath},
-    engine::{Command, EngineState, Stack},
-    record, Category, Example, PipelineData, ShellError, Signature, Span, Spanned, SyntaxShape,
-    Type, Value,
-};
+use nu_cmd_base::input_handler::{CmdArgument, operate};
+use nu_engine::command_prelude::*;
 
 struct Arguments {
     find: Vec<u8>,
@@ -32,8 +26,8 @@ impl Command for BytesReplace {
         Signature::build("bytes replace")
             .input_output_types(vec![
                 (Type::Binary, Type::Binary),
-                (Type::Table(vec![]), Type::Table(vec![])),
-                (Type::Record(vec![]), Type::Record(vec![])),
+                (Type::table(), Type::table()),
+                (Type::record(), Type::record()),
             ])
             .allow_variants_without_examples(true)
             .required("find", SyntaxShape::Binary, "The pattern to find.")
@@ -47,7 +41,7 @@ impl Command for BytesReplace {
             .category(Category::Bytes)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Find and replace binary."
     }
 
@@ -79,35 +73,29 @@ impl Command for BytesReplace {
             all: call.has_flag(engine_state, stack, "all")?,
         };
 
-        operate(replace, arg, input, call.head, engine_state.ctrlc.clone())
+        operate(replace, arg, input, call.head, engine_state.signals())
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Find and replace contents",
                 example: "0x[10 AA FF AA FF] | bytes replace 0x[10 AA] 0x[FF]",
-                result: Some(Value::test_binary (
-                    vec![0xFF, 0xFF, 0xAA, 0xFF],
-                )),
+                result: Some(Value::test_binary(vec![0xFF, 0xFF, 0xAA, 0xFF])),
             },
             Example {
                 description: "Find and replace all occurrences of find binary",
                 example: "0x[10 AA 10 BB 10] | bytes replace --all 0x[10] 0x[A0]",
-                result: Some(Value::test_binary (
-                    vec![0xA0, 0xAA, 0xA0, 0xBB, 0xA0],
-                )),
+                result: Some(Value::test_binary(vec![0xA0, 0xAA, 0xA0, 0xBB, 0xA0])),
             },
             Example {
                 description: "Find and replace all occurrences of find binary in table",
                 example: "[[ColA ColB ColC]; [0x[11 12 13] 0x[14 15 16] 0x[17 18 19]]] | bytes replace --all 0x[11] 0x[13] ColA ColC",
-                result: Some(Value::test_list (
-                    vec![Value::test_record(record! {
-                        "ColA" => Value::test_binary(vec![0x13, 0x12, 0x13]),
-                        "ColB" => Value::test_binary(vec![0x14, 0x15, 0x16]),
-                        "ColC" => Value::test_binary(vec![0x17, 0x18, 0x19]),
-                    })],
-                )),
+                result: Some(Value::test_list(vec![Value::test_record(record! {
+                    "ColA" => Value::test_binary(vec![0x13, 0x12, 0x13]),
+                    "ColB" => Value::test_binary(vec![0x14, 0x15, 0x16]),
+                    "ColC" => Value::test_binary(vec![0x17, 0x18, 0x19]),
+                })])),
             },
         ]
     }
