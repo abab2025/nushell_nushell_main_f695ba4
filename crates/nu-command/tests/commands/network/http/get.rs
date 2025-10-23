@@ -1,5 +1,7 @@
+use std::{thread, time::Duration};
+
 use mockito::Server;
-use nu_test_support::{nu, pipeline};
+use nu_test_support::nu;
 
 #[test]
 fn http_get_is_success() {
@@ -7,15 +9,7 @@ fn http_get_is_success() {
 
     let _mock = server.mock("GET", "/").with_body("foo").create();
 
-    let actual = nu!(pipeline(
-        format!(
-            r#"
-        http get {url}
-        "#,
-            url = server.url()
-        )
-        .as_str()
-    ));
+    let actual = nu!(format!(r#"http get {url}"#, url = server.url()));
 
     assert_eq!(actual.out, "foo")
 }
@@ -26,15 +20,7 @@ fn http_get_failed_due_to_server_error() {
 
     let _mock = server.mock("GET", "/").with_status(400).create();
 
-    let actual = nu!(pipeline(
-        format!(
-            r#"
-        http get {url}
-        "#,
-            url = server.url()
-        )
-        .as_str()
-    ));
+    let actual = nu!(format!(r#"http get {url}"#, url = server.url()));
 
     assert!(actual.err.contains("Bad request (400)"))
 }
@@ -49,15 +35,7 @@ fn http_get_with_accept_errors() {
         .with_body("error body")
         .create();
 
-    let actual = nu!(pipeline(
-        format!(
-            r#"
-        http get -e {url}
-        "#,
-            url = server.url()
-        )
-        .as_str()
-    ));
+    let actual = nu!(format!(r#"http get -e {url}"#, url = server.url()));
 
     assert!(actual.out.contains("error body"))
 }
@@ -72,14 +50,12 @@ fn http_get_with_accept_errors_and_full_raw_response() {
         .with_body("error body")
         .create();
 
-    let actual = nu!(pipeline(
-        format!(
-            r#"
-        http get -e -f {url} | $"($in.status) => ($in.body)"
+    let actual = nu!(format!(
+        r#"
+            http get -e -f {url}
+            | $"($in.status) => ($in.body)"
         "#,
-            url = server.url()
-        )
-        .as_str()
+        url = server.url()
     ));
 
     assert!(actual.out.contains("400 => error body"))
@@ -100,14 +76,12 @@ fn http_get_with_accept_errors_and_full_json_response() {
         )
         .create();
 
-    let actual = nu!(pipeline(
-        format!(
-            r#"
-        http get -e -f {url} | $"($in.status) => ($in.body.msg)"
+    let actual = nu!(format!(
+        r#"
+            http get -e -f {url}
+            | $"($in.status) => ($in.body.msg)"
         "#,
-            url = server.url()
-        )
-        .as_str()
+        url = server.url()
     ));
 
     assert!(actual.out.contains("400 => error body"))
@@ -149,12 +123,9 @@ fn http_get_full_response() {
 
     let _mock = server.mock("GET", "/").with_body("foo").create();
 
-    let actual = nu!(pipeline(
-        format!(
-            "http get --full {url} --headers [foo bar] | to json",
-            url = server.url()
-        )
-        .as_str()
+    let actual = nu!(format!(
+        "http get --full {url} --headers [foo bar] | to json",
+        url = server.url()
     ));
 
     let output: serde_json::Value = serde_json::from_str(&actual.out).unwrap();
@@ -187,9 +158,7 @@ fn http_get_follows_redirect() {
         .with_header("Location", "/bar")
         .create();
 
-    let actual = nu!(pipeline(
-        format!("http get {url}/foo", url = server.url()).as_str()
-    ));
+    let actual = nu!(format!("http get {url}/foo", url = server.url()));
 
     assert_eq!(&actual.out, "bar");
 }
@@ -205,12 +174,9 @@ fn http_get_redirect_mode_manual() {
         .with_header("Location", "/bar")
         .create();
 
-    let actual = nu!(pipeline(
-        format!(
-            "http get --redirect-mode manual {url}/foo",
-            url = server.url()
-        )
-        .as_str()
+    let actual = nu!(format!(
+        "http get --redirect-mode manual {url}/foo",
+        url = server.url()
     ));
 
     assert_eq!(&actual.out, "foo");
@@ -227,12 +193,9 @@ fn http_get_redirect_mode_error() {
         .with_header("Location", "/bar")
         .create();
 
-    let actual = nu!(pipeline(
-        format!(
-            "http get --redirect-mode error {url}/foo",
-            url = server.url()
-        )
-        .as_str()
+    let actual = nu!(format!(
+        "http get --redirect-mode error {url}/foo",
+        url = server.url()
     ));
 
     assert!(&actual.err.contains("nu::shell::network_failure"));
@@ -272,4 +235,95 @@ fn http_get_self_signed_fails() {
 fn http_get_self_signed_override() {
     let actual = nu!("http get --insecure https://self-signed.badssl.com/");
     assert!(actual.out.contains("<html>"));
+}
+
+#[test]
+fn http_get_with_invalid_mime_type() {
+    let mut server = Server::new();
+
+    let _mock = server
+        .mock("GET", "/foo.nuon")
+        .with_status(200)
+        // `what&ever` is not a parseable MIME type
+        .with_header("content-type", "what&ever")
+        .with_body("[1 2 3]")
+        .create();
+
+    // but `from nuon` is a known command in nu, so we take `foo.{ext}` and pass it to `from {ext}`
+    let actual = nu!(format!(
+        r#"http get {url}/foo.nuon | to json --raw"#,
+        url = server.url()
+    ));
+
+    assert_eq!(actual.out, "[1,2,3]");
+}
+
+#[test]
+fn http_get_with_unknown_mime_type() {
+    let mut server = Server::new();
+    let _mock = server
+        .mock("GET", "/foo")
+        .with_status(200)
+        // `application/nuon` is not an IANA-registered MIME type
+        .with_header("content-type", "application/nuon")
+        .with_body("[1 2 3]")
+        .create();
+
+    // but `from nuon` is a known command in nu, so we take `{garbage}/{whatever}` and pass it to `from {whatever}`
+    let actual = nu!(format!(
+        r#"
+            http get {url}/foo
+            | to json --raw
+        "#,
+        url = server.url()
+    ));
+
+    assert_eq!(actual.out, "[1,2,3]");
+}
+
+#[test]
+fn http_get_timeout() {
+    let mut server = Server::new();
+    let _mock = server
+        .mock("GET", "/")
+        .with_chunked_body(|w| {
+            thread::sleep(Duration::from_secs(10));
+            w.write_all(b"Delayed response!")
+        })
+        .create();
+
+    let actual = nu!(format!(
+        "http get --max-time 100ms {url}",
+        url = server.url()
+    ));
+
+    assert!(
+        &actual.err.contains("nu::shell::io::timed_out"),
+        "unexpected error: {:?}",
+        actual.err
+    );
+    assert!(
+        &actual.err.contains("Timed out"),
+        "unexpected error: {:?}",
+        actual.err
+    );
+}
+
+#[test]
+fn http_get_response_metadata() {
+    let mut server = Server::new();
+
+    let _mock = server
+        .mock("GET", "/")
+        .with_status(200)
+        .with_header("x-custom-header", "test-value")
+        .with_body("success")
+        .create();
+
+    let actual = nu!(format!(
+        r#"http get --raw {url} | metadata | get http_response | get status"#,
+        url = server.url()
+    ));
+
+    assert_eq!(actual.out, "200");
 }

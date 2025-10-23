@@ -1,142 +1,142 @@
-use crate::completions::{file_path_completion, Completer, CompletionOptions, SortBy};
+use crate::completions::{
+    Completer, CompletionOptions, SemanticSuggestion, SuggestionKind,
+    completion_common::FileSuggestion, completion_options::NuMatcher,
+};
+use nu_path::expand_tilde;
 use nu_protocol::{
-    engine::{EngineState, Stack, StateWorkingSet},
     Span,
+    engine::{Stack, StateWorkingSet, VirtualPath},
 };
 use reedline::Suggestion;
-use std::{
-    path::{is_separator, Path, MAIN_SEPARATOR as SEP, MAIN_SEPARATOR_STR},
-    sync::Arc,
-};
+use std::collections::HashSet;
 
-#[derive(Clone)]
+use super::completion_common::{complete_item, surround_remove};
+
 pub struct DotNuCompletion {
-    engine_state: Arc<EngineState>,
-    stack: Stack,
-}
-
-impl DotNuCompletion {
-    pub fn new(engine_state: Arc<EngineState>, stack: Stack) -> Self {
-        Self {
-            engine_state,
-            stack,
-        }
-    }
+    /// e.g. use std/a<tab>
+    pub std_virtual_path: bool,
 }
 
 impl Completer for DotNuCompletion {
     fn fetch(
         &mut self,
-        _: &StateWorkingSet,
-        prefix: Vec<u8>,
+        working_set: &StateWorkingSet,
+        stack: &Stack,
+        prefix: impl AsRef<str>,
         span: Span,
         offset: usize,
-        _: usize,
         options: &CompletionOptions,
-    ) -> Vec<Suggestion> {
-        let prefix_str = String::from_utf8_lossy(&prefix).replace('`', "");
-        let mut search_dirs: Vec<String> = vec![];
-
-        // If prefix_str is only a word we want to search in the current dir
-        let (base, partial) = prefix_str
-            .rsplit_once(is_separator)
-            .unwrap_or((".", &prefix_str));
-        let base_dir = base.replace(is_separator, MAIN_SEPARATOR_STR);
-        let mut partial = partial.to_string();
-        // On windows, this standardizes paths to use \
-        let mut is_current_folder = false;
-
+    ) -> Vec<SemanticSuggestion> {
         // Fetch the lib dirs
-        let lib_dirs: Vec<String> =
-            if let Some(lib_dirs) = self.engine_state.get_env_var("NU_LIB_DIRS") {
+        // NOTE: 2 ways to setup `NU_LIB_DIRS`
+        // 1. `const NU_LIB_DIRS = [paths]`, equal to `nu -I paths`
+        // 2. `$env.NU_LIB_DIRS = [paths]`
+        let const_lib_dirs = working_set
+            .find_variable(b"$NU_LIB_DIRS")
+            .and_then(|vid| working_set.get_variable(vid).const_val.as_ref());
+        let env_lib_dirs = working_set.get_env_var("NU_LIB_DIRS");
+        let mut search_dirs = [const_lib_dirs, env_lib_dirs]
+            .into_iter()
+            .flatten()
+            .flat_map(|lib_dirs| {
                 lib_dirs
                     .as_list()
                     .into_iter()
-                    .flat_map(|it| {
-                        it.iter().map(|x| {
-                            x.to_path()
-                                .expect("internal error: failed to convert lib path")
-                        })
-                    })
-                    .map(|it| {
-                        it.into_os_string()
-                            .into_string()
-                            .expect("internal error: failed to convert OS path")
-                    })
-                    .collect()
-            } else {
-                vec![]
-            };
+                    .flat_map(|it| it.iter().filter_map(|x| x.to_path().ok()))
+                    .map(expand_tilde)
+            })
+            .collect::<HashSet<_>>();
 
-        // Check if the base_dir is a folder
-        // rsplit_once removes the separator
-        if base_dir != "." {
-            // Add the base dir into the directories to be searched
-            search_dirs.push(base_dir.clone());
-
-            // Reset the partial adding the basic dir back
-            // in order to make the span replace work properly
-            let mut base_dir_partial = base_dir;
-            base_dir_partial.push_str(&partial);
-
-            partial = base_dir_partial;
-        } else {
-            // Fetch the current folder
-            let current_folder = self.engine_state.current_work_dir();
-            is_current_folder = true;
-
-            // Add the current folder and the lib dirs into the
-            // directories to be searched
-            search_dirs.push(current_folder);
-            search_dirs.extend(lib_dirs);
+        if let Ok(cwd) = working_set.permanent_state.cwd(None) {
+            search_dirs.insert(cwd.into_std_path_buf());
         }
 
-        // Fetch the files filtering the ones that ends with .nu
-        // and transform them into suggestions
-        let output: Vec<Suggestion> = search_dirs
-            .into_iter()
-            .flat_map(|search_dir| {
-                let completions = file_path_completion(
-                    span,
-                    &partial,
-                    &search_dir,
-                    options,
-                    self.engine_state.as_ref(),
-                    &self.stack,
-                );
-                completions
-                    .into_iter()
-                    .filter(move |it| {
-                        // Different base dir, so we list the .nu files or folders
-                        if !is_current_folder {
-                            it.1.ends_with(".nu") || it.1.ends_with(SEP)
-                        } else {
-                            // Lib dirs, so we filter only the .nu files or directory modules
-                            if it.1.ends_with(SEP) {
-                                Path::new(&search_dir).join(&it.1).join("mod.nu").exists()
-                            } else {
-                                it.1.ends_with(".nu")
-                            }
-                        }
-                    })
-                    .map(move |x| Suggestion {
-                        value: x.1,
-                        description: None,
-                        style: x.2,
-                        extra: None,
-                        span: reedline::Span {
-                            start: x.0.start - offset,
-                            end: x.0.end - offset,
+        let mut completions = Vec::new();
+
+        // Add std virtual paths first
+        if self.std_virtual_path {
+            let surround_prefix = prefix
+                .as_ref()
+                .chars()
+                .take_while(|c| "`'\"".contains(*c))
+                .collect::<String>();
+            let mut matcher = NuMatcher::new(&prefix, options);
+            // Where we have '/' in the prefix, e.g. use std/l
+            if let Some((base_dir, _)) = prefix.as_ref().rsplit_once("/") {
+                let base_dir = surround_remove(base_dir);
+                if let Some(VirtualPath::Dir(sub_paths)) = working_set.find_virtual_path(&base_dir)
+                {
+                    for sub_vp_id in sub_paths {
+                        let (path, sub_vp) = working_set.get_virtual_path(*sub_vp_id);
+                        let path = format!("{surround_prefix}{path}");
+                        matcher.add(
+                            path.clone(),
+                            FileSuggestion {
+                                path,
+                                span,
+                                style: None,
+                                is_dir: matches!(sub_vp, VirtualPath::Dir(_)),
+                            },
+                        );
+                    }
+                }
+            } else {
+                for path in ["std", "std-rfc"] {
+                    let path = format!("{surround_prefix}{path}");
+                    matcher.add(
+                        path.clone(),
+                        FileSuggestion {
+                            span,
+                            path,
+                            style: None,
+                            is_dir: true,
                         },
-                        append_whitespace: true,
-                    })
+                    );
+                }
+            }
+            completions.extend(matcher.results());
+        }
+
+        // Fetch the files
+        completions.extend(complete_item(
+            false,
+            span,
+            prefix.as_ref(),
+            &search_dirs
+                .iter()
+                .filter_map(|d| d.to_str())
+                .collect::<Vec<_>>(),
+            options,
+            working_set.permanent_state,
+            stack,
+        ));
+
+        let into_suggestion = |x: &FileSuggestion| SemanticSuggestion {
+            suggestion: Suggestion {
+                value: x.path.to_string(),
+                style: x.style,
+                span: reedline::Span {
+                    start: x.span.start - offset,
+                    end: x.span.end - offset,
+                },
+                append_whitespace: !x.is_dir,
+                ..Suggestion::default()
+            },
+            kind: Some(SuggestionKind::Module),
+        };
+
+        // Put files atop
+        completions
+            .iter()
+            // filtering the files that ends with .nu
+            .filter(|it| {
+                // for paths with spaces in them
+                let path = it.path.trim_end_matches('`');
+                path.ends_with(".nu")
             })
-            .collect();
-
-        output
-    }
-
-    fn get_sort_by(&self) -> SortBy {
-        SortBy::LevenshteinDistance
+            // or directories
+            .chain(completions.iter().filter(|it| it.is_dir))
+            .map(into_suggestion)
+            .collect::<Vec<_>>()
     }
 }

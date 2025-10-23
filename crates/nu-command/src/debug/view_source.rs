@@ -1,10 +1,6 @@
-use nu_engine::CallExt;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, IntoPipelineData, PipelineData, ShellError, Signature, SyntaxShape, Type,
-    Value,
-};
+use nu_engine::command_prelude::*;
+use nu_protocol::{Config, PipelineMetadata};
+
 use std::fmt::Write;
 
 #[derive(Clone)]
@@ -15,7 +11,7 @@ impl Command for ViewSource {
         "view source"
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "View a block, module, or a definition."
     }
 
@@ -36,7 +32,35 @@ impl Command for ViewSource {
         let arg: Value = call.req(engine_state, stack, 0)?;
         let arg_span = arg.span();
 
-        match arg {
+        let source = match arg {
+            Value::Int { val, .. } => {
+                if let Some(block) =
+                    engine_state.try_get_block(nu_protocol::BlockId::new(val as usize))
+                {
+                    if let Some(span) = block.span {
+                        let contents = engine_state.get_span_contents(span);
+                        Ok(Value::string(String::from_utf8_lossy(contents), call.head)
+                            .into_pipeline_data())
+                    } else {
+                        Err(ShellError::GenericError {
+                            error: "Cannot view int value".to_string(),
+                            msg: "the block does not have a viewable span".to_string(),
+                            span: Some(arg_span),
+                            help: None,
+                            inner: vec![],
+                        })
+                    }
+                } else {
+                    Err(ShellError::GenericError {
+                        error: format!("Block Id {} does not exist", arg.coerce_into_string()?),
+                        msg: "this number does not correspond to a block".to_string(),
+                        span: Some(arg_span),
+                        help: None,
+                        inner: vec![],
+                    })
+                }
+            }
+
             Value::String { val, .. } => {
                 if let Some(decl_id) = engine_state.find_decl(val.as_bytes(), &[]) {
                     // arg is a command
@@ -46,6 +70,7 @@ impl Command for ViewSource {
                     let vec_of_optional = &sig.optional_positional;
                     let rest = &sig.rest_positional;
                     let vec_of_flags = &sig.named;
+                    let type_signatures = &sig.input_output_types;
 
                     if decl.is_alias() {
                         if let Some(alias) = &decl.as_alias() {
@@ -58,18 +83,41 @@ impl Command for ViewSource {
                         }
                     }
                     // gets vector of positionals.
-                    else if let Some(block_id) = decl.get_block_id() {
+                    else if let Some(block_id) = decl.block_id() {
                         let block = engine_state.get_block(block_id);
                         if let Some(block_span) = block.span {
                             let contents = engine_state.get_span_contents(block_span);
                             // name of function
-                            let mut final_contents = format!("def {val} [ ");
+                            let mut final_contents = String::new();
+                            if val.contains(' ') {
+                                let _ = write!(&mut final_contents, "def \"{val}\" [");
+                            } else {
+                                let _ = write!(&mut final_contents, "def {val} [");
+                            };
+                            if !vec_of_required.is_empty()
+                                || !vec_of_optional.is_empty()
+                                || vec_of_flags.len() != 1
+                                || rest.is_some()
+                            {
+                                final_contents.push(' ');
+                            }
                             for n in vec_of_required {
                                 let _ = write!(&mut final_contents, "{}: {} ", n.name, n.shape);
-                                // positional argu,emts
+                                // positional arguments
                             }
                             for n in vec_of_optional {
-                                let _ = write!(&mut final_contents, "{}?: {} ", n.name, n.shape);
+                                if let Some(s) = n.default_value.clone() {
+                                    let _ = write!(
+                                        &mut final_contents,
+                                        "{}: {} = {} ",
+                                        n.name,
+                                        n.shape,
+                                        s.to_expanded_string(" ", &Config::default())
+                                    );
+                                } else {
+                                    let _ =
+                                        write!(&mut final_contents, "{}?: {} ", n.name, n.shape);
+                                }
                             }
                             for n in vec_of_flags {
                                 // skip adding the help flag
@@ -78,10 +126,10 @@ impl Command for ViewSource {
                                 }
                                 let _ = write!(&mut final_contents, "--{}", n.long);
                                 if let Some(short) = n.short {
-                                    let _ = write!(&mut final_contents, "(-{})", short);
+                                    let _ = write!(&mut final_contents, "(-{short})");
                                 }
                                 if let Some(arg) = &n.arg {
-                                    let _ = write!(&mut final_contents, ": {}", arg);
+                                    let _ = write!(&mut final_contents, ": {arg}");
                                 }
                                 final_contents.push(' ');
                             }
@@ -92,12 +140,25 @@ impl Command for ViewSource {
                                     rest_arg.name, rest_arg.shape
                                 );
                             }
+                            let len = type_signatures.len();
+                            if len != 0 {
+                                final_contents.push_str("]: [");
+                                let mut c = 0;
+                                for (insig, outsig) in type_signatures {
+                                    c += 1;
+                                    let s = format!("{insig} -> {outsig}");
+                                    final_contents.push_str(&s);
+                                    if c != len {
+                                        final_contents.push_str(", ")
+                                    }
+                                }
+                            }
                             final_contents.push_str("] ");
                             final_contents.push_str(&String::from_utf8_lossy(contents));
                             Ok(Value::string(final_contents, call.head).into_pipeline_data())
                         } else {
                             Err(ShellError::GenericError {
-                                error: "Cannot view value".to_string(),
+                                error: "Cannot view string value".to_string(),
                                 msg: "the command does not have a viewable block span".to_string(),
                                 span: Some(arg_span),
                                 help: None,
@@ -106,7 +167,7 @@ impl Command for ViewSource {
                         }
                     } else {
                         Err(ShellError::GenericError {
-                            error: "Cannot view value".to_string(),
+                            error: "Cannot view string decl value".to_string(),
                             msg: "the command does not have a viewable block".to_string(),
                             span: Some(arg_span),
                             help: None,
@@ -122,7 +183,7 @@ impl Command for ViewSource {
                             .into_pipeline_data())
                     } else {
                         Err(ShellError::GenericError {
-                            error: "Cannot view value".to_string(),
+                            error: "Cannot view string module value".to_string(),
                             msg: "the module does not have a viewable block".to_string(),
                             span: Some(arg_span),
                             help: None,
@@ -131,7 +192,7 @@ impl Command for ViewSource {
                     }
                 } else {
                     Err(ShellError::GenericError {
-                        error: "Cannot view value".to_string(),
+                        error: "Cannot view string value".to_string(),
                         msg: "this name does not correspond to a viewable value".to_string(),
                         span: Some(arg_span),
                         help: None,
@@ -140,8 +201,8 @@ impl Command for ViewSource {
                 }
             }
             value => {
-                if let Ok(block_id) = value.coerce_block() {
-                    let block = engine_state.get_block(block_id);
+                if let Ok(closure) = value.as_closure() {
+                    let block = engine_state.get_block(closure.block_id);
 
                     if let Some(span) = block.span {
                         let contents = engine_state.get_span_contents(span);
@@ -160,10 +221,16 @@ impl Command for ViewSource {
                     })
                 }
             }
-        }
+        };
+        source.map(|x| {
+            x.set_metadata(Some(PipelineMetadata {
+                content_type: Some("application/x-nuscript".into()),
+                ..Default::default()
+            }))
+        })
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "View the source of a code block",
@@ -183,7 +250,9 @@ impl Command for ViewSource {
             Example {
                 description: "View the source of a custom command with flags and arguments",
                 example: r#"def test [a?:any --b:int ...rest:string] { echo 'test' }; view source test"#,
-                result: Some(Value::test_string("def test [ a?: any --b: int ...rest: string] { echo 'test' }")),
+                result: Some(Value::test_string(
+                    "def test [ a?: any --b: int ...rest: string] { echo 'test' }",
+                )),
             },
             Example {
                 description: "View the source of a module",

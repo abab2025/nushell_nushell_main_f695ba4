@@ -1,26 +1,24 @@
-use nu_test_support::{nu, pipeline};
+use nu_test_support::nu;
 use std::str::FromStr;
 
 #[test]
 fn all() {
-    let sample = r#"
-                {
-                    meals: [
-                        {description: "1 large egg", calories: 90},
-                        {description: "1 cup white rice", calories: 250},
-                        {description: "1 tablespoon fish oil", calories: 108}
-                    ]
-                }
-            "#;
+    let sample = r#"{
+        meals: [
+            {description: "1 large egg", calories: 90},
+            {description: "1 cup white rice", calories: 250},
+            {description: "1 tablespoon fish oil", calories: 108}
+        ]
+    }"#;
 
-    let actual = nu!(pipeline(&format!(
+    let actual = nu!(format!(
         r#"
-                {sample}
-                | get meals
-                | get calories
-                | math sum
-            "#
-    )));
+            {sample}
+            | get meals
+            | get calories
+            | math sum
+        "#
+    ));
 
     assert_eq!(actual.out, "448");
 }
@@ -73,7 +71,18 @@ fn sum_of_a_row_containing_a_table_is_an_error() {
         cwd: "tests/fixtures/formats/",
         "open sample-sys-output.json | math sum"
     );
-    assert!(actual
-        .err
-        .contains("Attempted to compute the sum of a value that cannot be summed"));
+    assert!(actual.err.contains("can't convert record"));
+}
+
+#[test]
+fn const_sum() {
+    let actual = nu!("const SUM = [1 3] | math sum; $SUM");
+    assert_eq!(actual.out, "4");
+}
+
+#[test]
+fn cannot_sum_infinite_range() {
+    let actual = nu!("0.. | math sum");
+
+    assert!(actual.err.contains("nu::shell::incorrect_value"));
 }

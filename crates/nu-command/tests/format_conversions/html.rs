@@ -1,17 +1,24 @@
-use nu_test_support::{nu, pipeline};
+use nu_test_support::nu;
 
 #[test]
 fn out_html_simple() {
-    let actual = nu!(pipeline(
-        r#"
-            echo 3 | to html
-        "#
-    ));
+    let actual = nu!(r#"
+        echo 3 | to html
+    "#);
 
     assert_eq!(
         actual.out,
         r"<html><style>body { background-color:white;color:black; }</style><body>3</body></html>"
     );
+}
+
+#[test]
+fn out_html_metadata() {
+    let actual = nu!(r#"
+            echo 3 | to html | metadata | get content_type
+        "#);
+
+    assert_eq!(actual.out, r#"text/html; charset=utf-8"#);
 }
 
 #[test]
@@ -54,7 +61,7 @@ fn test_cd_html_color_flag_dark_false() {
 #[ignore]
 fn test_no_color_flag() {
     // TODO replace with something potentially more stable, otherwise this test needs to be
-    // manuallly updated when ever the help output changes
+    // manually updated when ever the help output changes
     let actual = nu!(r#"
                 cd --help | to html --no-color
             "#);

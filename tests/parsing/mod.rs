@@ -1,6 +1,6 @@
 use nu_test_support::fs::Stub::FileWithContentToBeTrimmed;
+use nu_test_support::nu;
 use nu_test_support::playground::Playground;
-use nu_test_support::{nu, pipeline};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -8,6 +8,15 @@ use rstest::rstest;
 fn source_file_relative_to_file() {
     let actual = nu!(cwd: "tests/parsing/samples", "
         nu source_file_relative.nu
+        ");
+
+    assert_eq!(actual.out, "5");
+}
+
+#[test]
+fn source_file_relative_to_config() {
+    let actual = nu!("
+        nu --config tests/parsing/samples/source_file_relative.nu --commands ''
         ");
 
     assert_eq!(actual.out, "5");
@@ -22,6 +31,15 @@ fn source_const_file() {
     ");
 
     assert_eq!(actual.out, "5");
+}
+
+#[test]
+fn source_circular() {
+    let actual = nu!(cwd: "tests/parsing/samples", "
+        nu source_circular_1.nu
+        ");
+
+    assert!(actual.err.contains("nu::parser::circular_import"));
 }
 
 #[test]
@@ -75,7 +93,7 @@ fn parse_file_relative_to_parsed_file_simple() {
         sandbox
             .mkdir("lol")
             .mkdir("lol/lol")
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "lol/lol/lol.nu",
                 "
                     use ../lol_shell.nu
@@ -83,20 +101,17 @@ fn parse_file_relative_to_parsed_file_simple() {
                     $env.LOL = (lol_shell ls)
                 ",
             )])
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "lol/lol_shell.nu",
                 r#"
                     export def ls [] { "lol" }
                 "#,
             )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                source-env lol/lol/lol.nu;
-                $env.LOL
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            source-env lol/lol/lol.nu;
+            $env.LOL
+        ");
 
         assert_eq!(actual.out, "lol");
     })
@@ -105,7 +120,7 @@ fn parse_file_relative_to_parsed_file_simple() {
 #[test]
 fn predecl_signature_single_inp_out_type() {
     Playground::setup("predecl_signature_single_inp_out_type", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "spam1.nu",
             "
                 def main [] { foo }
@@ -114,7 +129,7 @@ fn predecl_signature_single_inp_out_type() {
             ",
         )]);
 
-        let actual = nu!(cwd: dirs.test(), pipeline("nu spam1.nu"));
+        let actual = nu!(cwd: dirs.test(), "nu spam1.nu");
 
         assert_eq!(actual.out, "foo");
     })
@@ -125,7 +140,7 @@ fn predecl_signature_multiple_inp_out_types() {
     Playground::setup(
         "predecl_signature_multiple_inp_out_types",
         |dirs, sandbox| {
-            sandbox.with_files(vec![FileWithContentToBeTrimmed(
+            sandbox.with_files(&[FileWithContentToBeTrimmed(
                 "spam2.nu",
                 "
                 def main [] { foo }
@@ -134,7 +149,7 @@ fn predecl_signature_multiple_inp_out_types() {
             ",
             )]);
 
-            let actual = nu!(cwd: dirs.test(), pipeline("nu spam2.nu"));
+            let actual = nu!(cwd: dirs.test(), "nu spam2.nu");
 
             assert_eq!(actual.out, "foo");
         },
@@ -148,7 +163,7 @@ fn parse_file_relative_to_parsed_file() {
         sandbox
             .mkdir("lol")
             .mkdir("lol/lol")
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "lol/lol/lol.nu",
                 "
                     source-env ../../foo.nu
@@ -158,26 +173,23 @@ fn parse_file_relative_to_parsed_file() {
                     $env.LOL = $'($env.FOO) (lol_shell ls) (ls)'
                 ",
             )])
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "lol/lol_shell.nu",
                 r#"
                     export def ls [] { "lol" }
                 "#,
             )])
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "foo.nu",
                 "
                     $env.FOO = 'foo'
                 ",
             )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                source-env lol/lol/lol.nu;
-                $env.LOL
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            source-env lol/lol/lol.nu;
+            $env.LOL
+        ");
 
         assert_eq!(actual.out, "foo lol lol");
     })
@@ -188,32 +200,29 @@ fn parse_file_relative_to_parsed_file_dont_use_cwd_1() {
     Playground::setup("relative_files", |dirs, sandbox| {
         sandbox
             .mkdir("lol")
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "lol/lol.nu",
                 "
                     source-env foo.nu
                 ",
             )])
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "lol/foo.nu",
                 "
                     $env.FOO = 'good'
                 ",
             )])
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "foo.nu",
                 "
                     $env.FOO = 'bad'
                 ",
             )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                source-env lol/lol.nu;
-                $env.FOO
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            source-env lol/lol.nu;
+            $env.FOO
+        ");
 
         assert_eq!(actual.out, "good");
     })
@@ -224,25 +233,22 @@ fn parse_file_relative_to_parsed_file_dont_use_cwd_2() {
     Playground::setup("relative_files", |dirs, sandbox| {
         sandbox
             .mkdir("lol")
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "lol/lol.nu",
                 "
                     source-env foo.nu
                 ",
             )])
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "foo.nu",
                 "
                     $env.FOO = 'bad'
                 ",
             )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                source-env lol/lol.nu
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            source-env lol/lol.nu
+        ");
 
         assert!(actual.err.contains("File not found"));
     })
@@ -282,7 +288,7 @@ fn parse_long_duration() {
             "78.797877879789789sec" | into duration
         "#);
 
-    assert_eq!(actual.out, "1min 18sec 797ms");
+    assert_eq!(actual.out, "1min 18sec 797ms 877µs 879ns");
 }
 
 #[rstest]
@@ -330,4 +336,22 @@ fn parse_function_signature_name_is_builtin_var(#[case] phrase: &str) {
 fn parse_let_signature(#[case] phrase: &str) {
     let actual = nu!(phrase);
     assert!(actual.err.is_empty());
+}
+
+#[test]
+fn parse_let_signature_missing_colon() {
+    let actual = nu!("let a int = 1");
+    assert!(actual.err.contains("nu::parser::extra_tokens"));
+}
+
+#[test]
+fn parse_mut_signature_missing_colon() {
+    let actual = nu!("mut a record<a: int b: int> = {a: 1 b: 1}");
+    assert!(actual.err.contains("nu::parser::extra_tokens"));
+}
+
+#[test]
+fn parse_const_signature_missing_colon() {
+    let actual = nu!("const a string = 'Hello World\n'");
+    assert!(actual.err.contains("nu::parser::extra_tokens"));
 }

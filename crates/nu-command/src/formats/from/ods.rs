@@ -1,11 +1,7 @@
 use calamine::*;
-use indexmap::map::IndexMap;
-use nu_engine::CallExt;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, PipelineData, ShellError, Signature, Span, SyntaxShape, Type, Value,
-};
+use indexmap::IndexMap;
+use nu_engine::command_prelude::*;
+
 use std::io::Cursor;
 
 #[derive(Clone)]
@@ -18,7 +14,7 @@ impl Command for FromOds {
 
     fn signature(&self) -> Signature {
         Signature::build("from ods")
-            .input_output_types(vec![(Type::String, Type::Table(vec![]))])
+            .input_output_types(vec![(Type::String, Type::table())])
             .allow_variants_without_examples(true)
             .named(
                 "sheets",
@@ -29,7 +25,7 @@ impl Command for FromOds {
             .category(Category::Formats)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Parse OpenDocument Spreadsheet(.ods) data and create table."
     }
 
@@ -50,10 +46,11 @@ impl Command for FromOds {
             vec![]
         };
 
-        from_ods(input, head, sel_sheets)
+        let metadata = input.metadata().map(|md| md.with_content_type(None));
+        from_ods(input, head, sel_sheets).map(|pd| pd.set_metadata(metadata))
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Convert binary .ods data to a table",
@@ -85,28 +82,32 @@ fn convert_columns(columns: &[Value]) -> Result<Vec<String>, ShellError> {
 }
 
 fn collect_binary(input: PipelineData, span: Span) -> Result<Vec<u8>, ShellError> {
-    let mut bytes = vec![];
-    let mut values = input.into_iter();
+    if let PipelineData::ByteStream(stream, ..) = input {
+        stream.into_bytes()
+    } else {
+        let mut bytes = vec![];
+        let mut values = input.into_iter();
 
-    loop {
-        match values.next() {
-            Some(Value::Binary { val: b, .. }) => {
-                bytes.extend_from_slice(&b);
+        loop {
+            match values.next() {
+                Some(Value::Binary { val: b, .. }) => {
+                    bytes.extend_from_slice(&b);
+                }
+                Some(Value::Error { error, .. }) => return Err(*error),
+                Some(x) => {
+                    return Err(ShellError::UnsupportedInput {
+                        msg: "Expected binary from pipeline".to_string(),
+                        input: "value originates from here".into(),
+                        msg_span: span,
+                        input_span: x.span(),
+                    });
+                }
+                None => break,
             }
-            Some(Value::Error { error, .. }) => return Err(*error),
-            Some(x) => {
-                return Err(ShellError::UnsupportedInput {
-                    msg: "Expected binary from pipeline".to_string(),
-                    input: "value originates from here".into(),
-                    msg_span: span,
-                    input_span: x.span(),
-                })
-            }
-            None => break,
         }
-    }
 
-    Ok(bytes)
+        Ok(bytes)
+    }
 }
 
 fn from_ods(
@@ -167,7 +168,7 @@ fn from_ods(
         }
     }
 
-    Ok(PipelineData::Value(
+    Ok(PipelineData::value(
         Value::record(dict.into_iter().collect(), head),
         None,
     ))

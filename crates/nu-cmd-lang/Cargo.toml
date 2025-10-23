@@ -3,31 +3,44 @@ authors = ["The Nushell Project Developers"]
 build = "build.rs"
 description = "Nushell's core language commands"
 repository = "https://github.com/nushell/nushell/tree/main/crates/nu-cmd-lang"
-edition = "2021"
+edition = "2024"
 license = "MIT"
 name = "nu-cmd-lang"
-version = "0.91.1"
+version = "0.107.1"
 
 [lib]
 bench = false
 
-[dependencies]
-nu-engine = { path = "../nu-engine", version = "0.91.1" }
-nu-parser = { path = "../nu-parser", version = "0.91.1" }
-nu-protocol = { path = "../nu-protocol", version = "0.91.1" }
-nu-utils = { path = "../nu-utils", version = "0.91.1" }
+[lints]
+workspace = true
 
-itertools = "0.12"
-shadow-rs = { version = "0.26", default-features = false }
+[dependencies]
+nu-engine = { path = "../nu-engine", version = "0.107.1", default-features = false }
+nu-experimental = { path = "../nu-experimental", version = "0.107.1" }
+nu-parser = { path = "../nu-parser", version = "0.107.1" }
+nu-protocol = { path = "../nu-protocol", version = "0.107.1", default-features = false }
+nu-utils = { path = "../nu-utils", version = "0.107.1", default-features = false }
+nu-cmd-base = { path = "../nu-cmd-base", version = "0.107.1" }
+
+itertools = { workspace = true }
+shadow-rs = { version = "1.4", default-features = false }
 
 [build-dependencies]
-shadow-rs = { version = "0.26", default-features = false }
+shadow-rs = { version = "1.4", default-features = false, features = ["build"] }
+
+[dev-dependencies]
+quickcheck = { workspace = true }
+quickcheck_macros = { workspace = true }
+miette = { workspace = true }
 
 [features]
-mimalloc = []
-which-support = []
-trash-support = []
-sqlite = []
-dataframe = []
-static-link-openssl = []
-wasi = []
+default = ["os"]
+os = [
+  "nu-engine/os",
+  "nu-protocol/os",
+  "nu-utils/os",
+]
+plugin = [
+  "nu-protocol/plugin",
+  "os",
+]

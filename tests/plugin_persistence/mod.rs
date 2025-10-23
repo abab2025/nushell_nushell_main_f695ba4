@@ -12,7 +12,18 @@ fn plugin_list_shows_installed_plugins() {
         plugins: [("nu_plugin_inc"), ("nu_plugin_custom_values")],
         r#"(plugin list).name | str join ','"#
     );
-    assert_eq!("inc,custom_values", out.out);
+    assert_eq!("custom_values,inc", out.out);
+    assert!(out.status.success());
+}
+
+#[test]
+fn plugin_list_shows_installed_plugin_version() {
+    let out = nu_with_plugins!(
+        cwd: ".",
+        plugin: ("nu_plugin_inc"),
+        r#"(plugin list).version.0"#
+    );
+    assert_eq!(env!("CARGO_PKG_VERSION"), out.out);
     assert!(out.status.success());
 }
 
@@ -23,15 +34,15 @@ fn plugin_keeps_running_after_calling_it() {
         plugin: ("nu_plugin_inc"),
         r#"
             plugin stop inc
-            (plugin list).0.is_running | print
+            (plugin list).0.status == running | print
             print ";"
             "2.0.0" | inc -m | ignore
-            (plugin list).0.is_running | print
+            (plugin list).0.status == running | print
         "#
     );
     assert_eq!(
         "false;true", out.out,
-        "plugin list didn't show is_running = true"
+        "plugin list didn't show status = running"
     );
     assert!(out.status.success());
 }
@@ -43,16 +54,45 @@ fn plugin_process_exits_after_stop() {
         plugin: ("nu_plugin_inc"),
         r#"
             "2.0.0" | inc -m | ignore
+            sleep 500ms
             let pid = (plugin list).0.pid
-            ps | where pid == $pid | length | print
-            print ";"
+            if (ps | where pid == $pid | is-empty) {
+                error make {
+                    msg: "plugin process not running initially"
+                }
+            }
             plugin stop inc
-            sleep 10ms
-            ps | where pid == $pid | length | print
+            let start = (date now)
+            mut cond = true
+            while $cond {
+                sleep 100ms
+                $cond = (
+                    (ps | where pid == $pid | is-not-empty) and
+                    ((date now) - $start) < 5sec
+                )
+            }
+            ((date now) - $start) | into int
         "#
     );
-    assert_eq!("1;0", out.out, "plugin process did not stop running");
+
     assert!(out.status.success());
+
+    let nanos = out.out.parse::<i64>().expect("not a number");
+    assert!(
+        nanos < 5_000_000_000,
+        "not stopped after more than 5 seconds: {nanos} ns"
+    );
+}
+
+#[test]
+fn plugin_stop_can_find_by_filename() {
+    let result = nu_with_plugins!(
+        cwd: ".",
+        plugin: ("nu_plugin_inc"),
+        r#"plugin stop (plugin list | where name == inc).0.filename"#
+    );
+    assert!(result.status.success());
+    assert!(result.err.is_empty());
 }
 
 #[test]
@@ -73,7 +113,7 @@ fn plugin_process_exits_when_nushell_exits() {
     // use nu to check if process exists
     assert_eq!(
         "0",
-        nu!(format!("ps | where pid == {pid} | length")).out,
+        nu!(format!("sleep 500ms; ps | where pid == {pid} | length")).out,
         "plugin process {pid} is still running"
     );
 }
@@ -84,12 +124,12 @@ fn plugin_commands_run_without_error() {
         cwd: ".",
         plugins: [
             ("nu_plugin_inc"),
-            ("nu_plugin_stream_example"),
+            ("nu_plugin_example"),
             ("nu_plugin_custom_values"),
         ],
         r#"
             "2.0.0" | inc -m | ignore
-            stream_example seq 1 10 | ignore
+            example seq 1 10 | ignore
             custom-value generate | ignore
         "#
     );
@@ -103,14 +143,14 @@ fn plugin_commands_run_multiple_times_without_error() {
         cwd: ".",
         plugins: [
             ("nu_plugin_inc"),
-            ("nu_plugin_stream_example"),
+            ("nu_plugin_example"),
             ("nu_plugin_custom_values"),
         ],
         r#"
             ["2.0.0" "2.1.0" "2.2.0"] | each { inc -m } | print
-            stream_example seq 1 10 | ignore
+            example seq 1 10 | ignore
             custom-value generate | ignore
-            stream_example seq 1 20 | ignore
+            example seq 1 20 | ignore
             custom-value generate2 | ignore
         "#
     );
@@ -195,15 +235,16 @@ fn custom_values_can_still_be_collapsed_after_stop() {
 #[test]
 fn plugin_gc_can_be_configured_to_stop_plugins_immediately() {
     // I know the test is to stop "immediately", but if we actually check immediately it could
-    // lead to a race condition. So there's a 1ms sleep just to be fair.
+    // lead to a race condition. Using 100ms sleep just because with contention we don't really
+    // know for sure how long this could take
     let out = nu_with_plugins!(
         cwd: ".",
         plugin: ("nu_plugin_inc"),
         r#"
             $env.config.plugin_gc = { default: { stop_after: 0sec } }
             "2.3.0" | inc -M
-            sleep 1ms
-            (plugin list | where name == inc).0.is_running
+            sleep 100ms
+            (plugin list | where name == inc).0.status == running
         "#
     );
     assert!(out.status.success());
@@ -219,8 +260,8 @@ fn plugin_gc_can_be_configured_to_stop_plugins_immediately() {
                 }
             }
             "2.3.0" | inc -M
-            sleep 1ms
-            (plugin list | where name == inc).0.is_running
+            sleep 100ms
+            (plugin list | where name == inc).0.status == running
         "#
     );
     assert!(out.status.success());
@@ -235,12 +276,24 @@ fn plugin_gc_can_be_configured_to_stop_plugins_after_delay() {
         r#"
             $env.config.plugin_gc = { default: { stop_after: 50ms } }
             "2.3.0" | inc -M
-            sleep 100ms
-            (plugin list | where name == inc).0.is_running
+            let start = (date now)
+            mut cond = true
+            while $cond {
+                sleep 100ms
+                $cond = (
+                    (plugin list | where name == inc).0.status == running and
+                    ((date now) - $start) < 5sec
+                )
+            }
+            ((date now) - $start) | into int
         "#
     );
     assert!(out.status.success());
-    assert_eq!("false", out.out, "with config as default");
+    let nanos = out.out.parse::<i64>().expect("not a number");
+    assert!(
+        nanos < 5_000_000_000,
+        "with config as default: more than 5 seconds: {nanos} ns"
+    );
 
     let out = nu_with_plugins!(
         cwd: ".",
@@ -252,12 +305,24 @@ fn plugin_gc_can_be_configured_to_stop_plugins_after_delay() {
                 }
             }
             "2.3.0" | inc -M
-            sleep 100ms
-            (plugin list | where name == inc).0.is_running
+            let start = (date now)
+            mut cond = true
+            while $cond {
+                sleep 100ms
+                $cond = (
+                    (plugin list | where name == inc).0.status == running and
+                    ((date now) - $start) < 5sec
+                )
+            }
+            ((date now) - $start) | into int
         "#
     );
     assert!(out.status.success());
-    assert_eq!("false", out.out, "with inc-specific config");
+    let nanos = out.out.parse::<i64>().expect("not a number");
+    assert!(
+        nanos < 5_000_000_000,
+        "with inc-specific config: more than 5 seconds: {nanos} ns"
+    );
 }
 
 #[test]
@@ -268,7 +333,7 @@ fn plugin_gc_can_be_configured_as_disabled() {
         r#"
             $env.config.plugin_gc = { default: { enabled: false, stop_after: 0sec } }
             "2.3.0" | inc -M
-            (plugin list | where name == inc).0.is_running
+            (plugin list | where name == inc).0.status == running
         "#
     );
     assert!(out.status.success());
@@ -285,7 +350,7 @@ fn plugin_gc_can_be_configured_as_disabled() {
                 }
             }
             "2.3.0" | inc -M
-            (plugin list | where name == inc).0.is_running
+            (plugin list | where name == inc).0.status == running
         "#
     );
     assert!(out.status.success());
@@ -298,11 +363,11 @@ fn plugin_gc_can_be_disabled_by_plugin() {
         cwd: ".",
         plugin: ("nu_plugin_example"),
         r#"
-            nu-example-disable-gc
+            example disable-gc
             $env.config.plugin_gc = { default: { stop_after: 0sec } }
-            nu-example-1 1 foo | ignore # ensure we've run the plugin with the new config
-            sleep 10ms
-            (plugin list | where name == example).0.is_running
+            example one 1 foo | ignore # ensure we've run the plugin with the new config
+            sleep 100ms
+            (plugin list | where name == example).0.status == running
         "#
     );
     assert!(out.status.success());
@@ -313,11 +378,11 @@ fn plugin_gc_can_be_disabled_by_plugin() {
 fn plugin_gc_does_not_stop_plugin_while_stream_output_is_active() {
     let out = nu_with_plugins!(
         cwd: ".",
-        plugin: ("nu_plugin_stream_example"),
+        plugin: ("nu_plugin_example"),
         r#"
             $env.config.plugin_gc = { default: { stop_after: 10ms } }
             # This would exceed the configured time
-            stream_example seq 1 500 | each { |n| sleep 1ms; $n } | length | print
+            example seq 1 500 | each { |n| sleep 1ms; $n } | length | print
         "#
     );
     assert!(out.status.success());

@@ -5,7 +5,7 @@ use nu_test_support::playground::Playground;
 #[test]
 fn checks_if_existing_file_exists() {
     Playground::setup("path_exists_1", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
 
         let actual = nu!(
             cwd: dirs.test(),
@@ -62,6 +62,18 @@ fn checks_tilde_relative_path_exists() {
 fn const_path_exists() {
     let actual = nu!("const exists = ('~' | path exists); $exists");
     assert_eq!(actual.out, "true");
+}
+
+#[test]
+fn path_exists_under_a_non_directory() {
+    Playground::setup("path_exists_6", |dirs, _| {
+        let actual = nu!(
+                cwd: dirs.test(),
+                "touch test_file; 'test_file/aaa' | path exists"
+        );
+        assert_eq!(actual.out, "false");
+        assert!(actual.err.is_empty());
+    })
 }
 
 #[test]
