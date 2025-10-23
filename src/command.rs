@@ -1,14 +1,11 @@
-use nu_engine::{get_full_help, CallExt};
-use nu_parser::parse;
-use nu_parser::{escape_for_script_arg, escape_quote_string};
-use nu_protocol::report_error;
+use nu_engine::{command_prelude::*, get_full_help};
+use nu_parser::{escape_for_script_arg, parse};
 use nu_protocol::{
-    ast::{Call, Expr, Expression, PipelineElement},
-    engine::{Command, EngineState, Stack, StateWorkingSet},
-    Category, Example, IntoPipelineData, PipelineData, ShellError, Signature, Spanned, SyntaxShape,
-    Value,
+    ast::{Expr, Expression},
+    engine::StateWorkingSet,
+    report_parse_error,
 };
-use nu_utils::stdout_write_all_and_flush;
+use nu_utils::{escape_quote_string, stdout_write_all_and_flush};
 
 pub(crate) fn gather_commandline_args() -> (Vec<String>, String, Vec<String>) {
     // Would be nice if we had a way to parse this. The first flags we see will be going to nushell
@@ -19,10 +16,10 @@ pub(crate) fn gather_commandline_args() -> (Vec<String>, String, Vec<String>) {
     let mut args = std::env::args();
 
     // Mimic the behaviour of bash/zsh
-    if let Some(argv0) = args.next() {
-        if argv0.starts_with('-') {
-            args_to_nushell.push("--login".into());
-        }
+    if let Some(argv0) = args.next()
+        && argv0.starts_with('-')
+    {
+        args_to_nushell.push("--login".into());
     }
 
     while let Some(arg) = args.next() {
@@ -32,13 +29,30 @@ pub(crate) fn gather_commandline_args() -> (Vec<String>, String, Vec<String>) {
         }
 
         let flag_value = match arg.as_ref() {
-            "--commands" | "-c" | "--table-mode" | "-m" | "-e" | "--execute" | "--config"
-            | "--env-config" | "-I" | "ide-ast" => args.next().map(|a| escape_quote_string(&a)),
+            "--commands" | "-c" | "--table-mode" | "-m" | "--error-style" | "-e" | "--execute"
+            | "--config" | "--env-config" | "-I" | "ide-ast" => {
+                args.next().map(|a| escape_quote_string(&a))
+            }
             #[cfg(feature = "plugin")]
             "--plugin-config" => args.next().map(|a| escape_quote_string(&a)),
-            "--log-level" | "--log-target" | "--testbin" | "--threads" | "-t"
-            | "--include-path" | "--lsp" | "--ide-goto-def" | "--ide-hover" | "--ide-complete"
-            | "--ide-check" => args.next(),
+            "--log-level"
+            | "--log-target"
+            | "--log-include"
+            | "--log-exclude"
+            | "--testbin"
+            | "--threads"
+            | "-t"
+            | "--include-path"
+            | "--lsp"
+            | "--ide-goto-def"
+            | "--ide-hover"
+            | "--ide-complete"
+            | "--ide-check"
+            | "--experimental-options" => args.next(),
+            #[cfg(feature = "mcp")]
+            "--mcp" => args.next(),
+            #[cfg(feature = "plugin")]
+            "--plugins" => args.next(),
             _ => None,
         };
 
@@ -67,8 +81,7 @@ pub(crate) fn parse_commandline_args(
 
         let output = parse(&mut working_set, None, commandline_args.as_bytes(), false);
         if let Some(err) = working_set.parse_errors.first() {
-            report_error(&working_set, err);
-
+            report_parse_error(&working_set, err);
             std::process::exit(1);
         }
 
@@ -81,137 +94,189 @@ pub(crate) fn parse_commandline_args(
     let mut stack = Stack::new();
 
     // We should have a successful parse now
-    if let Some(pipeline) = block.pipelines.first() {
-        if let Some(PipelineElement::Expression(
-            _,
-            Expression {
-                expr: Expr::Call(call),
-                ..
-            },
-        )) = pipeline.elements.first()
-        {
-            let redirect_stdin = call.get_named_arg("stdin");
-            let login_shell = call.get_named_arg("login");
-            let interactive_shell = call.get_named_arg("interactive");
-            let commands = call.get_flag_expr("commands");
-            let testbin = call.get_flag_expr("testbin");
-            #[cfg(feature = "plugin")]
-            let plugin_file = call.get_flag_expr("plugin-config");
-            let no_config_file = call.get_named_arg("no-config-file");
-            let no_history = call.get_named_arg("no-history");
-            let no_std_lib = call.get_named_arg("no-std-lib");
-            let config_file = call.get_flag_expr("config");
-            let env_file = call.get_flag_expr("env-config");
-            let log_level = call.get_flag_expr("log-level");
-            let log_target = call.get_flag_expr("log-target");
-            let execute = call.get_flag_expr("execute");
-            let table_mode: Option<Value> =
-                call.get_flag(engine_state, &mut stack, "table-mode")?;
+    if let Some(pipeline) = block.pipelines.first()
+        && let Some(Expr::Call(call)) = pipeline.elements.first().map(|e| &e.expr.expr)
+    {
+        let redirect_stdin = call.get_named_arg("stdin");
+        let login_shell = call.get_named_arg("login");
+        let interactive_shell = call.get_named_arg("interactive");
+        let commands = call.get_flag_expr("commands");
+        let testbin = call.get_flag_expr("testbin");
+        #[cfg(feature = "plugin")]
+        let plugin_file = call.get_flag_expr("plugin-config");
+        #[cfg(feature = "plugin")]
+        let plugins = call.get_flag_expr("plugins");
+        let no_config_file = call.get_named_arg("no-config-file");
+        let no_history = call.get_named_arg("no-history");
+        let no_std_lib = call.get_named_arg("no-std-lib");
+        let config_file = call.get_flag_expr("config");
+        let env_file = call.get_flag_expr("env-config");
+        let log_level = call.get_flag_expr("log-level");
+        let log_target = call.get_flag_expr("log-target");
+        let log_include = call.get_flag_expr("log-include");
+        let log_exclude = call.get_flag_expr("log-exclude");
+        let execute = call.get_flag_expr("execute");
+        let table_mode: Option<Value> = call.get_flag(engine_state, &mut stack, "table-mode")?;
+        let error_style: Option<Value> = call.get_flag(engine_state, &mut stack, "error-style")?;
+        let no_newline = call.get_named_arg("no-newline");
+        let experimental_options = call.get_flag_expr("experimental-options");
 
-            // ide flags
-            let lsp = call.has_flag(engine_state, &mut stack, "lsp")?;
-            let include_path = call.get_flag_expr("include-path");
-            let ide_goto_def: Option<Value> =
-                call.get_flag(engine_state, &mut stack, "ide-goto-def")?;
-            let ide_hover: Option<Value> = call.get_flag(engine_state, &mut stack, "ide-hover")?;
-            let ide_complete: Option<Value> =
-                call.get_flag(engine_state, &mut stack, "ide-complete")?;
-            let ide_check: Option<Value> = call.get_flag(engine_state, &mut stack, "ide-check")?;
-            let ide_ast: Option<Spanned<String>> = call.get_named_arg("ide-ast");
+        // ide flags
+        let lsp = call.has_flag(engine_state, &mut stack, "lsp")?;
+        let include_path = call.get_flag_expr("include-path");
+        let ide_goto_def: Option<Value> =
+            call.get_flag(engine_state, &mut stack, "ide-goto-def")?;
+        let ide_hover: Option<Value> = call.get_flag(engine_state, &mut stack, "ide-hover")?;
+        let ide_complete: Option<Value> =
+            call.get_flag(engine_state, &mut stack, "ide-complete")?;
+        let ide_check: Option<Value> = call.get_flag(engine_state, &mut stack, "ide-check")?;
+        let ide_ast: Option<Spanned<String>> = call.get_named_arg("ide-ast");
 
-            fn extract_contents(
-                expression: Option<&Expression>,
-            ) -> Result<Option<Spanned<String>>, ShellError> {
-                if let Some(expr) = expression {
-                    let str = expr.as_string();
-                    if let Some(str) = str {
-                        Ok(Some(Spanned {
-                            item: str,
-                            span: expr.span,
-                        }))
-                    } else {
-                        Err(ShellError::TypeMismatch {
-                            err_message: "string".into(),
-                            span: expr.span,
-                        })
-                    }
+        #[cfg(feature = "mcp")]
+        let mcp = call.has_flag(engine_state, &mut stack, "mcp")?;
+
+        fn extract_contents(
+            expression: Option<&Expression>,
+        ) -> Result<Option<Spanned<String>>, ShellError> {
+            if let Some(expr) = expression {
+                let str = expr.as_string();
+                if let Some(str) = str {
+                    Ok(Some(Spanned {
+                        item: str,
+                        span: expr.span,
+                    }))
                 } else {
-                    Ok(None)
+                    Err(ShellError::TypeMismatch {
+                        err_message: "string".into(),
+                        span: expr.span,
+                    })
                 }
+            } else {
+                Ok(None)
             }
-
-            let commands = extract_contents(commands)?;
-            let testbin = extract_contents(testbin)?;
-            #[cfg(feature = "plugin")]
-            let plugin_file = extract_contents(plugin_file)?;
-            let config_file = extract_contents(config_file)?;
-            let env_file = extract_contents(env_file)?;
-            let log_level = extract_contents(log_level)?;
-            let log_target = extract_contents(log_target)?;
-            let execute = extract_contents(execute)?;
-            let include_path = extract_contents(include_path)?;
-
-            let help = call.has_flag(engine_state, &mut stack, "help")?;
-
-            if help {
-                let full_help = get_full_help(
-                    &Nu.signature(),
-                    &Nu.examples(),
-                    engine_state,
-                    &mut stack,
-                    true,
-                );
-
-                let _ = std::panic::catch_unwind(move || stdout_write_all_and_flush(full_help));
-
-                std::process::exit(0);
-            }
-
-            if call.has_flag(engine_state, &mut stack, "version")? {
-                let version = env!("CARGO_PKG_VERSION").to_string();
-                let _ = std::panic::catch_unwind(move || {
-                    stdout_write_all_and_flush(format!("{version}\n"))
-                });
-
-                std::process::exit(0);
-            }
-
-            return Ok(NushellCliArgs {
-                redirect_stdin,
-                login_shell,
-                interactive_shell,
-                commands,
-                testbin,
-                #[cfg(feature = "plugin")]
-                plugin_file,
-                no_config_file,
-                no_history,
-                no_std_lib,
-                config_file,
-                env_file,
-                log_level,
-                log_target,
-                execute,
-                include_path,
-                ide_goto_def,
-                ide_hover,
-                ide_complete,
-                lsp,
-                ide_check,
-                ide_ast,
-                table_mode,
-            });
         }
+
+        fn extract_path(
+            expression: Option<&Expression>,
+        ) -> Result<Option<Spanned<String>>, ShellError> {
+            if let Some(expr) = expression {
+                let tuple = expr.as_filepath();
+                if let Some((str, _)) = tuple {
+                    Ok(Some(Spanned {
+                        item: str,
+                        span: expr.span,
+                    }))
+                } else {
+                    Err(ShellError::TypeMismatch {
+                        err_message: "path".into(),
+                        span: expr.span,
+                    })
+                }
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn extract_list(
+            expression: Option<&Expression>,
+            type_name: &str,
+            mut extract_item: impl FnMut(&Expression) -> Option<String>,
+        ) -> Result<Option<Vec<Spanned<String>>>, ShellError> {
+            expression
+                .map(|expr| match &expr.expr {
+                    Expr::List(list) => list
+                        .iter()
+                        .map(|item| {
+                            extract_item(item.expr())
+                                .map(|s| s.into_spanned(item.expr().span))
+                                .ok_or_else(|| ShellError::TypeMismatch {
+                                    err_message: type_name.into(),
+                                    span: item.expr().span,
+                                })
+                        })
+                        .collect::<Result<Vec<Spanned<String>>, _>>(),
+                    _ => Err(ShellError::TypeMismatch {
+                        err_message: format!("list<{type_name}>"),
+                        span: expr.span,
+                    }),
+                })
+                .transpose()
+        }
+
+        let commands = extract_contents(commands)?;
+        let testbin = extract_contents(testbin)?;
+        #[cfg(feature = "plugin")]
+        let plugin_file = extract_path(plugin_file)?;
+        #[cfg(feature = "plugin")]
+        let plugins = extract_list(plugins, "path", |expr| expr.as_filepath().map(|t| t.0))?;
+        let config_file = extract_path(config_file)?;
+        let env_file = extract_path(env_file)?;
+        let log_level = extract_contents(log_level)?;
+        let log_target = extract_contents(log_target)?;
+        let log_include = extract_list(log_include, "string", |expr| expr.as_string())?;
+        let log_exclude = extract_list(log_exclude, "string", |expr| expr.as_string())?;
+        let execute = extract_contents(execute)?;
+        let include_path = extract_contents(include_path)?;
+        let experimental_options =
+            extract_list(experimental_options, "string", |expr| expr.as_string())?;
+
+        let help = call.has_flag(engine_state, &mut stack, "help")?;
+
+        if help {
+            let full_help = get_full_help(&Nu, engine_state, &mut stack);
+
+            let _ = std::panic::catch_unwind(move || stdout_write_all_and_flush(full_help));
+
+            std::process::exit(0);
+        }
+
+        if call.has_flag(engine_state, &mut stack, "version")? {
+            let version = env!("CARGO_PKG_VERSION").to_string();
+            let _ = std::panic::catch_unwind(move || {
+                stdout_write_all_and_flush(format!("{version}\n"))
+            });
+
+            std::process::exit(0);
+        }
+
+        return Ok(NushellCliArgs {
+            redirect_stdin,
+            login_shell,
+            interactive_shell,
+            commands,
+            testbin,
+            #[cfg(feature = "plugin")]
+            plugin_file,
+            #[cfg(feature = "plugin")]
+            plugins,
+            no_config_file,
+            no_history,
+            no_std_lib,
+            config_file,
+            env_file,
+            log_level,
+            log_target,
+            log_include,
+            log_exclude,
+            execute,
+            include_path,
+            ide_goto_def,
+            ide_hover,
+            ide_complete,
+            lsp,
+            ide_check,
+            ide_ast,
+            table_mode,
+            error_style,
+            no_newline,
+            experimental_options,
+            #[cfg(feature = "mcp")]
+            mcp,
+        });
     }
 
     // Just give the help and exit if the above fails
-    let full_help = get_full_help(
-        &Nu.signature(),
-        &Nu.examples(),
-        engine_state,
-        &mut stack,
-        true,
-    );
+    let full_help = get_full_help(&Nu, engine_state, &mut stack);
     print!("{full_help}");
     std::process::exit(1);
 }
@@ -225,6 +290,8 @@ pub(crate) struct NushellCliArgs {
     pub(crate) testbin: Option<Spanned<String>>,
     #[cfg(feature = "plugin")]
     pub(crate) plugin_file: Option<Spanned<String>>,
+    #[cfg(feature = "plugin")]
+    pub(crate) plugins: Option<Vec<Spanned<String>>>,
     pub(crate) no_config_file: Option<Spanned<String>>,
     pub(crate) no_history: Option<Spanned<String>>,
     pub(crate) no_std_lib: Option<Spanned<String>>,
@@ -232,8 +299,12 @@ pub(crate) struct NushellCliArgs {
     pub(crate) env_file: Option<Spanned<String>>,
     pub(crate) log_level: Option<Spanned<String>>,
     pub(crate) log_target: Option<Spanned<String>>,
+    pub(crate) log_include: Option<Vec<Spanned<String>>>,
+    pub(crate) log_exclude: Option<Vec<Spanned<String>>>,
     pub(crate) execute: Option<Spanned<String>>,
     pub(crate) table_mode: Option<Value>,
+    pub(crate) error_style: Option<Value>,
+    pub(crate) no_newline: Option<Spanned<String>>,
     pub(crate) include_path: Option<Spanned<String>>,
     pub(crate) lsp: bool,
     pub(crate) ide_goto_def: Option<Value>,
@@ -241,6 +312,9 @@ pub(crate) struct NushellCliArgs {
     pub(crate) ide_complete: Option<Value>,
     pub(crate) ide_check: Option<Value>,
     pub(crate) ide_ast: Option<Spanned<String>>,
+    pub(crate) experimental_options: Option<Vec<Spanned<String>>>,
+    #[cfg(feature = "mcp")]
+    pub(crate) mcp: bool,
 }
 
 #[derive(Clone)]
@@ -253,7 +327,7 @@ impl Command for Nu {
 
     fn signature(&self) -> Signature {
         let mut signature = Signature::build("nu")
-            .usage("The nushell language and shell.")
+            .description("The nushell language and shell.")
             .named(
                 "commands",
                 SyntaxShape::String,
@@ -280,6 +354,13 @@ impl Command for Nu {
                 "the table mode to use. rounded is default.",
                 Some('m'),
             )
+            .named(
+                "error-style",
+                SyntaxShape::String,
+                "the error style to use (fancy or plain). default: fancy",
+                None,
+            )
+            .switch("no-newline", "print the result for --commands(-c) without a newline", None)
             .switch(
                 "no-config-file",
                 "start with no config file and no env file",
@@ -300,13 +381,13 @@ impl Command for Nu {
             .switch("version", "print the version", Some('v'))
             .named(
                 "config",
-                SyntaxShape::String,
+                SyntaxShape::Filepath,
                 "start with an alternate config file",
                 None,
             )
             .named(
                 "env-config",
-                SyntaxShape::String,
+                SyntaxShape::Filepath,
                 "start with an alternate environment config file",
                 None,
             )
@@ -341,14 +422,25 @@ impl Command for Nu {
             )
             .switch("ide-ast", "generate the ast on the given source", None);
 
+        #[cfg(feature = "mcp")]
+        {
+            signature = signature.switch("mcp", "start nu's model context protocol server", None);
+        }
         #[cfg(feature = "plugin")]
         {
-            signature = signature.named(
-                "plugin-config",
-                SyntaxShape::String,
-                "start with an alternate plugin signature file",
-                None,
-            );
+            signature = signature
+                .named(
+                    "plugin-config",
+                    SyntaxShape::Filepath,
+                    "start with an alternate plugin registry file",
+                    None,
+                )
+                .named(
+                    "plugins",
+                    SyntaxShape::List(Box::new(SyntaxShape::Filepath)),
+                    "list of plugin executable files to load, separately from the registry file",
+                    None,
+                )
         }
 
         signature = signature
@@ -364,6 +456,18 @@ impl Command for Nu {
                 "set the target for the log to output. stdout, stderr(default), mixed or file",
                 None,
             )
+            .named(
+                "log-include",
+                SyntaxShape::List(Box::new(SyntaxShape::String)),
+                "set the Rust module prefixes to include in the log output. default: [nu]",
+                None,
+            )
+            .named(
+                "log-exclude",
+                SyntaxShape::List(Box::new(SyntaxShape::String)),
+                "set the Rust module prefixes to exclude from the log output",
+                None,
+            )
             .switch(
                 "stdin",
                 "redirect standard input to a command (with `-c`) or a script file",
@@ -373,6 +477,12 @@ impl Command for Nu {
                 "testbin",
                 SyntaxShape::String,
                 "run internal test binary",
+                None,
+            )
+            .named(
+                "experimental-options",
+                SyntaxShape::List(Box::new(SyntaxShape::String)),
+                r#"enable or disable experimental options, use `"all"` to set all active options"#,
                 None,
             )
             .optional(
@@ -390,7 +500,7 @@ impl Command for Nu {
         signature
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "The nushell language and shell."
     }
 
@@ -401,14 +511,10 @@ impl Command for Nu {
         call: &Call,
         _input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
-        Ok(Value::string(
-            get_full_help(&Nu.signature(), &Nu.examples(), engine_state, stack, true),
-            call.head,
-        )
-        .into_pipeline_data())
+        Ok(Value::string(get_full_help(self, engine_state, stack), call.head).into_pipeline_data())
     }
 
-    fn examples(&self) -> Vec<nu_protocol::Example> {
+    fn examples(&self) -> Vec<nu_protocol::Example<'_>> {
         vec![
             Example {
                 description: "Run a script",

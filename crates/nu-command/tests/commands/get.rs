@@ -1,6 +1,6 @@
 use nu_test_support::fs::Stub::FileWithContent;
+use nu_test_support::nu;
 use nu_test_support::playground::Playground;
-use nu_test_support::{nu, pipeline};
 
 #[test]
 fn simple_get_record() {
@@ -17,7 +17,7 @@ fn simple_get_list() {
 #[test]
 fn fetches_a_row() {
     Playground::setup("get_test_1", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContent(
+        sandbox.with_files(&[FileWithContent(
             "sample.toml",
             r#"
                 nu_party_venue = "zion"
@@ -33,7 +33,7 @@ fn fetches_a_row() {
 #[test]
 fn fetches_by_index() {
     Playground::setup("get_test_2", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContent(
+        sandbox.with_files(&[FileWithContent(
             "sample.toml",
             r#"
                 [package]
@@ -53,7 +53,7 @@ fn fetches_by_index() {
 #[test]
 fn fetches_by_column_path() {
     Playground::setup("get_test_3", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContent(
+        sandbox.with_files(&[FileWithContent(
             "sample.toml",
             r#"
                 [package]
@@ -70,7 +70,7 @@ fn fetches_by_column_path() {
 #[test]
 fn column_paths_are_either_double_quoted_or_regular_unquoted_words_separated_by_dot() {
     Playground::setup("get_test_4", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContent(
+        sandbox.with_files(&[FileWithContent(
             "sample.toml",
             r#"
                 [package]
@@ -88,7 +88,7 @@ fn column_paths_are_either_double_quoted_or_regular_unquoted_words_separated_by_
 #[test]
 fn fetches_more_than_one_column_path() {
     Playground::setup("get_test_5", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContent(
+        sandbox.with_files(&[FileWithContent(
             "sample.toml",
             r#"
                 [[fortune_tellers]]
@@ -105,14 +105,11 @@ fn fetches_more_than_one_column_path() {
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                open sample.toml
-                | get fortune_tellers.2.name fortune_tellers.0.name fortune_tellers.1.name
-                | get 2
-            "
-        ));
+        let actual = nu!(cwd: dirs.test(), "
+            open sample.toml
+            | get fortune_tellers.2.name fortune_tellers.0.name fortune_tellers.1.name
+            | get 2
+        ");
 
         assert_eq!(actual.out, "JT");
     })
@@ -121,7 +118,7 @@ fn fetches_more_than_one_column_path() {
 #[test]
 fn errors_fetching_by_column_not_present() {
     Playground::setup("get_test_6", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContent(
+        sandbox.with_files(&[FileWithContent(
             "sample.toml",
             r#"
                 [tacos]
@@ -141,7 +138,7 @@ fn errors_fetching_by_column_not_present() {
 #[test]
 fn errors_fetching_by_column_using_a_number() {
     Playground::setup("get_test_7", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContent(
+        sandbox.with_files(&[FileWithContent(
             "sample.toml",
             r#"
                 [spanish_lesson]
@@ -158,7 +155,7 @@ fn errors_fetching_by_column_using_a_number() {
 #[test]
 fn errors_fetching_by_index_out_of_bounds() {
     Playground::setup("get_test_8", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContent(
+        sandbox.with_files(&[FileWithContent(
             "sample.toml",
             r#"
                 [spanish_lesson]
@@ -196,14 +193,20 @@ fn get_does_not_delve_too_deep_in_nested_lists() {
 
 #[test]
 fn ignore_errors_works() {
-    let actual = nu!(r#" let path = "foo"; {} | get -i $path | to nuon "#);
+    let actual = nu!(r#" let path = "foo"; {} | get -o $path | to nuon "#);
 
     assert_eq!(actual.out, "null");
 }
 
 #[test]
 fn ignore_multiple() {
-    let actual = nu!(r#"[[a];[b]] | get -i c d | to nuon"#);
+    let actual = nu!(r#"[[a];[b]] | get -o c d | to nuon"#);
 
     assert_eq!(actual.out, "[[null], [null]]");
+}
+
+#[test]
+fn test_const() {
+    let actual = nu!(r#"const x = [1 2 3] | get 1; $x"#);
+    assert_eq!(actual.out, "2");
 }

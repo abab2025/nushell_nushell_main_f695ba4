@@ -1,16 +1,16 @@
 use nu_engine::eval_block;
-use nu_protocol::debugger::WithoutDebug;
 use nu_protocol::{
+    BlockId, IntoPipelineData, Span, Value,
+    debugger::WithoutDebug,
     engine::{EngineState, Stack},
-    IntoPipelineData, Span, Value,
 };
-use reedline::{menu_functions::parse_selection_char, Completer, Suggestion};
+use reedline::{Completer, Suggestion, menu_functions::parse_selection_char};
 use std::sync::Arc;
 
 const SELECTION_CHAR: char = '!';
 
 pub struct NuMenuCompleter {
-    block_id: usize,
+    block_id: BlockId,
     span: Span,
     stack: Stack,
     engine_state: Arc<EngineState>,
@@ -19,7 +19,7 @@ pub struct NuMenuCompleter {
 
 impl NuMenuCompleter {
     pub fn new(
-        block_id: usize,
+        block_id: BlockId,
         span: Span,
         stack: Stack,
         engine_state: Arc<EngineState>,
@@ -28,7 +28,7 @@ impl NuMenuCompleter {
         Self {
             block_id,
             span,
-            stack,
+            stack: stack.reset_out_dest().collect_value(),
             engine_state,
             only_buffer_difference,
         }
@@ -41,33 +41,26 @@ impl Completer for NuMenuCompleter {
 
         let block = self.engine_state.get_block(self.block_id);
 
-        if let Some(buffer) = block.signature.get_positional(0) {
-            if let Some(buffer_id) = &buffer.var_id {
-                let line_buffer = Value::string(parsed.remainder, self.span);
-                self.stack.add_var(*buffer_id, line_buffer);
-            }
+        if let Some(buffer) = block.signature.get_positional(0)
+            && let Some(buffer_id) = &buffer.var_id
+        {
+            let line_buffer = Value::string(parsed.remainder, self.span);
+            self.stack.add_var(*buffer_id, line_buffer);
         }
 
-        if let Some(position) = block.signature.get_positional(1) {
-            if let Some(position_id) = &position.var_id {
-                let line_buffer = Value::int(pos as i64, self.span);
-                self.stack.add_var(*position_id, line_buffer);
-            }
+        if let Some(position) = block.signature.get_positional(1)
+            && let Some(position_id) = &position.var_id
+        {
+            let line_buffer = Value::int(pos as i64, self.span);
+            self.stack.add_var(*position_id, line_buffer);
         }
 
         let input = Value::nothing(self.span).into_pipeline_data();
 
-        let res = eval_block::<WithoutDebug>(
-            &self.engine_state,
-            &mut self.stack,
-            block,
-            input,
-            false,
-            false,
-        );
+        let res = eval_block::<WithoutDebug>(&self.engine_state, &mut self.stack, block, input)
+            .map(|p| p.body);
 
-        if let Ok(values) = res {
-            let values = values.into_value(self.span);
+        if let Ok(values) = res.and_then(|data| data.into_value(self.span)) {
             convert_to_suggestions(values, line, pos, self.only_buffer_difference)
         } else {
             Vec::new()
@@ -150,10 +143,9 @@ fn convert_to_suggestions(
             vec![Suggestion {
                 value: text,
                 description,
-                style: None,
                 extra,
                 span,
-                append_whitespace: false,
+                ..Suggestion::default()
             }]
         }
         Value::List { vals, .. } => vals
@@ -162,9 +154,6 @@ fn convert_to_suggestions(
             .collect(),
         _ => vec![Suggestion {
             value: format!("Not a record: {value:?}"),
-            description: None,
-            style: None,
-            extra: None,
             span: reedline::Span {
                 start: if only_buffer_difference {
                     pos - line.len()
@@ -177,7 +166,7 @@ fn convert_to_suggestions(
                     line.len()
                 },
             },
-            append_whitespace: false,
+            ..Suggestion::default()
         }],
     }
 }

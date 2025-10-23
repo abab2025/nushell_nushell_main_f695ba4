@@ -1,9 +1,5 @@
 use crate::filters::empty::empty;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, PipelineData, ShellError, Signature, SyntaxShape, Type, Value,
-};
+use nu_engine::command_prelude::*;
 
 #[derive(Clone)]
 pub struct IsNotEmpty;
@@ -24,7 +20,7 @@ impl Command for IsNotEmpty {
             .category(Category::Filters)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Check for non-empty values."
     }
 
@@ -39,7 +35,7 @@ impl Command for IsNotEmpty {
         empty(engine_state, stack, call, input, true)
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Check if a string is empty",

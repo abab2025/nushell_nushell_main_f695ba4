@@ -9,7 +9,7 @@ fn each_works_separately() {
 
 #[test]
 fn each_group_works() {
-    let actual = nu!("echo [1 2 3 4 5 6] | group 3 | to json --raw");
+    let actual = nu!("echo [1 2 3 4 5 6] | chunks 3 | to json --raw");
 
     assert_eq!(actual.out, "[[1,2,3],[4,5,6]]");
 }
@@ -32,7 +32,7 @@ fn each_window_stride() {
 fn each_no_args_in_block() {
     let actual = nu!("echo [[foo bar]; [a b] [c d] [e f]] | each {|i| $i | to json -r } | get 1");
 
-    assert_eq!(actual.out, r#"{"foo": "c","bar": "d"}"#);
+    assert_eq!(actual.out, r#"{"foo":"c","bar":"d"}"#);
 }
 
 #[test]
@@ -59,17 +59,41 @@ fn each_while_uses_enumerate_index() {
 }
 
 #[test]
-fn each_element_continue_command() {
-    let actual =
-        nu!("[1,2,3,4,6,7] | each { |x| if ($x mod 2 == 0) {continue} else { $x }} | to nuon");
-
-    assert_eq!(actual.out, "[1, 3, 7]");
+fn errors_in_nested_each_show() {
+    let actual = nu!("[[1,2]] | each {|x| $x | each {|y| error make {msg: \"oh noes\"} } }");
+    assert!(actual.err.contains("oh noes"))
 }
 
 #[test]
-fn each_element_break_command() {
-    let actual =
-        nu!("[1,2,5,4,6,7] | each { |x| if ($x mod 3 == 0) {break} else { $x }} | to nuon");
+fn errors_in_nested_each_full_chain() {
+    let actual = nu!(r#" 0..1 | each {|i| 0..1 | each {|j| error make {msg: boom} } } "#);
 
-    assert_eq!(actual.out, "[1, 2, 5, 4]");
+    let eval_block_with_input_count = actual.err.matches("eval_block_with_input").count();
+    assert_eq!(eval_block_with_input_count, 2);
+}
+
+#[test]
+fn each_noop_on_single_null() {
+    let actual = nu!("null | each { \"test\" } | describe");
+
+    assert_eq!(actual.out, "nothing");
+}
+
+#[test]
+fn each_flatten_dont_collect() {
+    let collected = nu!(r##"
+        def round  [] { each {|e| print -n $"\(($e)\)"; $e } }
+        def square [] { each {|e| print -n  $"[($e)]";  $e } }
+        [0 3] | each {|e| $e..<($e + 3) | round } | flatten | square | ignore
+    "##);
+
+    assert_eq!(collected.out, r#"(0)(1)(2)[0][1][2](3)(4)(5)[3][4][5]"#);
+
+    let streamed = nu!(r##"
+        def round  [] { each {|e| print -n $"\(($e)\)"; $e } }
+        def square [] { each {|e| print -n  $"[($e)]";  $e } }
+        [0 3] | each --flatten {|e| $e..<($e + 3) | round } | square | ignore
+    "##);
+
+    assert_eq!(streamed.out, r#"(0)[0](1)[1](2)[2](3)[3](4)[4](5)[5]"#);
 }

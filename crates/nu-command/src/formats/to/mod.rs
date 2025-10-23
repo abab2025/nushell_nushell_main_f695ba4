@@ -3,6 +3,8 @@ mod csv;
 mod delimited;
 mod json;
 mod md;
+mod msgpack;
+mod msgpackz;
 mod nuon;
 mod text;
 mod toml;
@@ -15,11 +17,13 @@ pub use self::toml::ToToml;
 pub use command::To;
 pub use json::ToJson;
 pub use md::ToMd;
-pub use nuon::value_to_string;
+pub use msgpack::ToMsgpack;
+pub use msgpackz::ToMsgpackz;
 pub use nuon::ToNuon;
 pub use text::ToText;
 pub use tsv::ToTsv;
 pub use xml::ToXml;
-pub use yaml::ToYaml;
+pub use yaml::{ToYaml, ToYml};
 
+#[cfg(any(feature = "network", feature = "sqlite"))]
 pub(crate) use json::value_to_json_value;

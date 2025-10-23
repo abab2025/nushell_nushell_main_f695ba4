@@ -7,7 +7,7 @@
 # decode and encode information that is read and written to stdin and stdout
 #
 # To register the plugin use:
-# 	register <path-to-py-file>
+# 	plugin add <path-to-py-file>
 #
 # Be careful with the spans. Miette will crash if a span is outside the
 # size of the contents vector. We strongly suggest using the span found in the
@@ -27,7 +27,8 @@ import sys
 import json
 
 
-NUSHELL_VERSION = "0.91.1"
+NUSHELL_VERSION = "0.107.1"
+PLUGIN_VERSION = "0.1.1"  # bump if you change commands!
 
 
 def signatures():
@@ -43,22 +44,18 @@ def signatures():
             {
                 "sig": {
                     "name": "nu-python",
-                    "usage": "Signature test for Python",
-                    "extra_usage": "",
-                    "input_type": "Any",
-                    "output_type": "Any",
+                    "description": "Signature test for Python",
+                    "extra_description": "",
                     "required_positional": [
                         {
                             "name": "a",
                             "desc": "required integer value",
                             "shape": "Int",
-                            "var_id": None,
                         },
                         {
                             "name": "b",
                             "desc": "required string value",
                             "shape": "String",
-                            "var_id": None,
                         },
                     ],
                     "optional_positional": [
@@ -66,14 +63,12 @@ def signatures():
                             "name": "opt",
                             "desc": "Optional number",
                             "shape": "Int",
-                            "var_id": None,
                         }
                     ],
                     "rest_positional": {
                         "name": "rest",
                         "desc": "rest value string",
                         "shape": "String",
-                        "var_id": None,
                     },
                     "named": [
                         {
@@ -82,7 +77,6 @@ def signatures():
                             "arg": None,
                             "required": False,
                             "desc": "Display the help message for this command",
-                            "var_id": None,
                         },
                         {
                             "long": "flag",
@@ -90,7 +84,6 @@ def signatures():
                             "arg": None,
                             "required": False,
                             "desc": "a flag for the signature",
-                            "var_id": None,
                         },
                         {
                             "long": "named",
@@ -98,7 +91,6 @@ def signatures():
                             "arg": "String",
                             "required": False,
                             "desc": "named string",
-                            "var_id": None,
                         },
                     ],
                     "input_output_types": [["Any", "Any"]],
@@ -130,33 +122,34 @@ def process_call(id, plugin_call):
     sys.stderr.write("\n")
 
     # Get the span from the call
-    span = plugin_call["Run"]["call"]["head"]
+    span = plugin_call["call"]["head"]
 
     # Creates a Value of type List that will be encoded and sent to Nushell
+    def f(x, y):
+        return {"Int": {"val": x * y, "span": span}}
+
     value = {
-        "Value": {
-            "List": {
-                "vals": [
-                    {
-                        "Record": {
-                            "val": {
-                                "cols": ["one", "two", "three"],
-                                "vals": [
-                                    {
-                                        "Int": {
-                                            "val": x * y,
-                                            "span": span
-                                        }
-                                    } for y in [0, 1, 2]
-                                ]
-                            },
-                            "span": span
+        "Value": [
+            {
+                "List": {
+                    "vals": [
+                        {
+                            "Record": {
+                                "val": {
+                                    "one": f(x, 0),
+                                    "two": f(x, 1),
+                                    "three": f(x, 2),
+                                },
+                                "span": span,
+                            }
                         }
-                    } for x in range(0, 10)
-                ],
-                "span": span
-            }
-        }
+                        for x in range(0, 10)
+                    ],
+                    "span": span,
+                }
+            },
+            None,
+        ]
     }
 
     write_response(id, {"PipelineData": value})
@@ -177,9 +170,9 @@ def tell_nushell_hello():
     """
     hello = {
         "Hello": {
-            "protocol": "nu-plugin", # always this value
+            "protocol": "nu-plugin",  # always this value
             "version": NUSHELL_VERSION,
-            "features": []
+            "features": [],
         }
     }
     sys.stdout.write(json.dumps(hello))
@@ -202,18 +195,31 @@ def write_response(id, response):
     sys.stdout.flush()
 
 
-def write_error(id, msg, span=None):
+def write_error(id, text, span=None):
     """
     Use this error format to send errors to nushell in response to a plugin call. The ID of the
     plugin call is required.
     """
-    error = {
-        "Error": {
-            "label": "ERROR from plugin",
-            "msg": msg,
-            "span": span
+    error = (
+        {
+            "Error": {
+                "msg": "ERROR from plugin",
+                "labels": [
+                    {
+                        "text": text,
+                        "span": span,
+                    }
+                ],
+            }
         }
-    }
+        if span is not None
+        else {
+            "Error": {
+                "msg": "ERROR from plugin",
+                "help": text,
+            }
+        }
+    )
     write_response(id, error)
 
 
@@ -224,13 +230,22 @@ def handle_input(input):
         else:
             return
     elif input == "Goodbye":
-        return
+        exit(0)
     elif "Call" in input:
         [id, plugin_call] = input["Call"]
-        if "Signature" in plugin_call:
+        if plugin_call == "Metadata":
+            write_response(
+                id,
+                {
+                    "Metadata": {
+                        "version": PLUGIN_VERSION,
+                    }
+                },
+            )
+        elif plugin_call == "Signature":
             write_response(id, signatures())
         elif "Run" in plugin_call:
-            process_call(id, plugin_call)
+            process_call(id, plugin_call["Run"])
         else:
             write_error(id, "Operation not supported: " + str(plugin_call))
     else:
@@ -244,6 +259,7 @@ def plugin():
     for line in sys.stdin:
         input = json.loads(line)
         handle_input(input)
+
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--stdio":

@@ -1,18 +1,11 @@
 use fancy_regex::Regex;
 use nu_cmd_base::formats::to::delimited::merge_descriptors;
-use nu_engine::CallExt;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    record, Category, Config, DataSource, Example, IntoPipelineData, PipelineData,
-    PipelineMetadata, ShellError, Signature, Spanned, SyntaxShape, Type, Value,
-};
+use nu_engine::command_prelude::*;
+use nu_protocol::{Config, DataSource, PipelineMetadata};
 use nu_utils::IgnoreCaseExt;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::error::Error;
-use std::fmt::Write;
+use std::{collections::HashMap, error::Error, fmt::Write};
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct HtmlThemes {
@@ -108,7 +101,7 @@ impl Command for ToHtml {
             .named(
                 "theme",
                 SyntaxShape::String,
-                "the name of the theme to use (github, blulocolight, ...)",
+                "the name of the theme to use (github, blulocolight, ...); case-insensitive",
                 Some('t'),
             )
             .switch(
@@ -116,16 +109,24 @@ impl Command for ToHtml {
                 "produce a color table of all available themes",
                 Some('l'),
             )
+            .switch("raw", "do not escape html tags", Some('r'))
             .category(Category::Formats)
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
-                description: "Outputs an  HTML string representing the contents of this table",
+                description: "Outputs an HTML string representing the contents of this table",
                 example: "[[foo bar]; [1 2]] | to html",
                 result: Some(Value::test_string(
                     r#"<html><style>body { background-color:white;color:black; }</style><body><table><thead><tr><th>foo</th><th>bar</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table></body></html>"#,
+                )),
+            },
+            Example {
+                description: "Outputs an HTML string using a record of xml data",
+                example: r#"{tag: a attributes: { style: "color: red" } content: ["hello!"] } | to xml | to html --raw"#,
+                result: Some(Value::test_string(
+                    r#"<html><style>body { background-color:white;color:black; }</style><body><a style="color: red">hello!</a></body></html>"#,
                 )),
             },
             Example {
@@ -145,11 +146,11 @@ impl Command for ToHtml {
         ]
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Convert table into simple HTML."
     }
 
-    fn extra_usage(&self) -> &str {
+    fn extra_description(&self) -> &str {
         "Screenshots of the themes can be browsed here: https://github.com/mbadolato/iTerm2-Color-Schemes."
     }
 
@@ -170,8 +171,15 @@ fn get_theme_from_asset_file(
 ) -> Result<HashMap<&'static str, String>, ShellError> {
     let theme_name = match theme {
         Some(s) => &s.item,
-        None => "default", // There is no theme named "default" so this will be HtmlTheme::default(), which is "nu_default".
+        None => {
+            return Ok(convert_html_theme_to_hash_map(
+                is_dark,
+                &HtmlTheme::default(),
+            ));
+        }
     };
+
+    let theme_span = theme.map(|s| s.span).unwrap_or(Span::unknown());
 
     // 228 themes come from
     // https://github.com/mbadolato/iTerm2-Color-Schemes/tree/master/windowsterminal
@@ -182,8 +190,17 @@ fn get_theme_from_asset_file(
     let th = asset
         .themes
         .into_iter()
-        .find(|n| n.name.eq_ignore_case(theme_name)) // case insensitive search
-        .unwrap_or_default();
+        .find(|n| n.name.eq_ignore_case(theme_name)); // case insensitive search
+
+    let th = match th {
+        Some(t) => t,
+        None => {
+            return Err(ShellError::TypeMismatch {
+                err_message: format!("Unknown HTML theme '{theme_name}'"),
+                span: theme_span,
+            });
+        }
+    };
 
     Ok(convert_html_theme_to_hash_map(is_dark, &th))
 }
@@ -245,8 +262,9 @@ fn to_html(
     let dark = call.has_flag(engine_state, stack, "dark")?;
     let partial = call.has_flag(engine_state, stack, "partial")?;
     let list = call.has_flag(engine_state, stack, "list")?;
+    let raw = call.has_flag(engine_state, stack, "raw")?;
     let theme: Option<Spanned<String>> = call.get_flag(engine_state, stack, "theme")?;
-    let config = engine_state.get_config();
+    let config = &stack.get_config(engine_state);
 
     let vec_of_values = input.into_iter().collect::<Vec<Value>>();
     let headers = merge_descriptors(&vec_of_values);
@@ -255,141 +273,151 @@ fn to_html(
     let mut output_string = String::new();
     let mut regex_hm: HashMap<u32, (&str, String)> = HashMap::with_capacity(17);
 
-    // Being essentially a 'help' option, this can afford to be relatively unoptimised
     if list {
-        // If asset doesn't work, make sure to return the default theme
-        let html_themes = get_html_themes("228_themes.json").unwrap_or_default();
-
-        let result: Vec<Value> = html_themes
-            .themes
-            .into_iter()
-            .map(|n| {
-                Value::record(
-                    record! {
-                        "name" => Value::string(n.name, head),
-                        "black" => Value::string(n.black, head),
-                        "red" => Value::string(n.red, head),
-                        "green" => Value::string(n.green, head),
-                        "yellow" => Value::string(n.yellow, head),
-                        "blue" => Value::string(n.blue, head),
-                        "purple" => Value::string(n.purple, head),
-                        "cyan" => Value::string(n.cyan, head),
-                        "white" => Value::string(n.white, head),
-                        "brightBlack" => Value::string(n.brightBlack, head),
-                        "brightRed" => Value::string(n.brightRed, head),
-                        "brightGreen" => Value::string(n.brightGreen, head),
-                        "brightYellow" => Value::string(n.brightYellow, head),
-                        "brightBlue" => Value::string(n.brightBlue, head),
-                        "brightPurple" => Value::string(n.brightPurple, head),
-                        "brightCyan" => Value::string(n.brightCyan, head),
-                        "brightWhite" => Value::string(n.brightWhite, head),
-                        "background" => Value::string(n.background, head),
-                        "foreground" => Value::string(n.foreground, head),
-                    },
-                    head,
-                )
-            })
-            .collect();
-        return Ok(
-            Value::list(result, head).into_pipeline_data_with_metadata(PipelineMetadata {
-                data_source: DataSource::HtmlThemes,
-            }),
-        );
-    } else {
-        let theme_span = match &theme {
-            Some(v) => v.span,
-            None => head,
-        };
-
-        let color_hm = get_theme_from_asset_file(dark, theme.as_ref());
-        let color_hm = match color_hm {
-            Ok(c) => c,
-            _ => {
-                return Err(ShellError::GenericError {
-                    error: "Error finding theme name".into(),
-                    msg: "Error finding theme name".into(),
-                    span: Some(theme_span),
-                    help: None,
-                    inner: vec![],
-                })
-            }
-        };
-
-        // change the color of the page
-        if !partial {
-            write!(
-                &mut output_string,
-                r"<html><style>body {{ background-color:{};color:{}; }}</style><body>",
-                color_hm
-                    .get("background")
-                    .expect("Error getting background color"),
-                color_hm
-                    .get("foreground")
-                    .expect("Error getting foreground color")
-            )
-            .unwrap();
-        } else {
-            write!(
-                &mut output_string,
-                "<div style=\"background-color:{};color:{};\">",
-                color_hm
-                    .get("background")
-                    .expect("Error getting background color"),
-                color_hm
-                    .get("foreground")
-                    .expect("Error getting foreground color")
-            )
-            .unwrap();
-        }
-
-        let inner_value = match vec_of_values.len() {
-            0 => String::default(),
-            1 => match headers {
-                Some(headers) => html_table(vec_of_values, headers, config),
-                None => {
-                    let value = &vec_of_values[0];
-                    html_value(value.clone(), config)
-                }
-            },
-            _ => match headers {
-                Some(headers) => html_table(vec_of_values, headers, config),
-                None => html_list(vec_of_values, config),
-            },
-        };
-
-        output_string.push_str(&inner_value);
-
-        if !partial {
-            output_string.push_str("</body></html>");
-        } else {
-            output_string.push_str("</div>")
-        }
-
-        // Check to see if we want to remove all color or change ansi to html colors
-        if html_color {
-            setup_html_color_regexes(&mut regex_hm, &color_hm);
-            output_string = run_regexes(&regex_hm, &output_string);
-        } else if no_color {
-            setup_no_color_regexes(&mut regex_hm);
-            output_string = run_regexes(&regex_hm, &output_string);
-        }
+        // Being essentially a 'help' option, this can afford to be relatively unoptimised
+        return Ok(theme_demo(head));
     }
-    Ok(Value::string(output_string, head).into_pipeline_data())
+    let theme_span = match &theme {
+        Some(v) => v.span,
+        None => head,
+    };
+
+    let color_hm = match get_theme_from_asset_file(dark, theme.as_ref()) {
+        Ok(c) => c,
+        Err(e) => match e {
+            ShellError::TypeMismatch {
+                err_message,
+                span: _,
+            } => {
+                return Err(ShellError::TypeMismatch {
+                    err_message,
+                    span: theme_span,
+                });
+            }
+            _ => return Err(e),
+        },
+    };
+
+    // change the color of the page
+    if !partial {
+        write!(
+            &mut output_string,
+            r"<html><style>body {{ background-color:{};color:{}; }}</style><body>",
+            color_hm
+                .get("background")
+                .expect("Error getting background color"),
+            color_hm
+                .get("foreground")
+                .expect("Error getting foreground color")
+        )
+        .unwrap();
+    } else {
+        write!(
+            &mut output_string,
+            "<div style=\"background-color:{};color:{};\">",
+            color_hm
+                .get("background")
+                .expect("Error getting background color"),
+            color_hm
+                .get("foreground")
+                .expect("Error getting foreground color")
+        )
+        .unwrap();
+    }
+
+    let inner_value = match vec_of_values.len() {
+        0 => String::default(),
+        1 => match headers {
+            Some(headers) => html_table(vec_of_values, headers, raw, config),
+            None => {
+                let value = &vec_of_values[0];
+                html_value(value.clone(), raw, config)
+            }
+        },
+        _ => match headers {
+            Some(headers) => html_table(vec_of_values, headers, raw, config),
+            None => html_list(vec_of_values, raw, config),
+        },
+    };
+
+    output_string.push_str(&inner_value);
+
+    if !partial {
+        output_string.push_str("</body></html>");
+    } else {
+        output_string.push_str("</div>")
+    }
+
+    // Check to see if we want to remove all color or change ansi to html colors
+    if html_color {
+        setup_html_color_regexes(&mut regex_hm, &color_hm);
+        output_string = run_regexes(&regex_hm, &output_string);
+    } else if no_color {
+        setup_no_color_regexes(&mut regex_hm);
+        output_string = run_regexes(&regex_hm, &output_string);
+    }
+
+    let metadata = PipelineMetadata {
+        data_source: nu_protocol::DataSource::None,
+        content_type: Some(mime::TEXT_HTML_UTF_8.to_string()),
+        ..Default::default()
+    };
+
+    Ok(Value::string(output_string, head).into_pipeline_data_with_metadata(metadata))
 }
 
-fn html_list(list: Vec<Value>, config: &Config) -> String {
+fn theme_demo(span: Span) -> PipelineData {
+    // If asset doesn't work, make sure to return the default theme
+    let html_themes = get_html_themes("228_themes.json").unwrap_or_default();
+    let result: Vec<Value> = html_themes
+        .themes
+        .into_iter()
+        .map(|n| {
+            Value::record(
+                record! {
+                    "name" => Value::string(n.name, span),
+                    "black" => Value::string(n.black, span),
+                    "red" => Value::string(n.red, span),
+                    "green" => Value::string(n.green, span),
+                    "yellow" => Value::string(n.yellow, span),
+                    "blue" => Value::string(n.blue, span),
+                    "purple" => Value::string(n.purple, span),
+                    "cyan" => Value::string(n.cyan, span),
+                    "white" => Value::string(n.white, span),
+                    "brightBlack" => Value::string(n.brightBlack, span),
+                    "brightRed" => Value::string(n.brightRed, span),
+                    "brightGreen" => Value::string(n.brightGreen, span),
+                    "brightYellow" => Value::string(n.brightYellow, span),
+                    "brightBlue" => Value::string(n.brightBlue, span),
+                    "brightPurple" => Value::string(n.brightPurple, span),
+                    "brightCyan" => Value::string(n.brightCyan, span),
+                    "brightWhite" => Value::string(n.brightWhite, span),
+                    "background" => Value::string(n.background, span),
+                    "foreground" => Value::string(n.foreground, span),
+                },
+                span,
+            )
+        })
+        .collect();
+    Value::list(result, span).into_pipeline_data_with_metadata(PipelineMetadata {
+        data_source: DataSource::HtmlThemes,
+        ..Default::default()
+    })
+}
+
+fn html_list(list: Vec<Value>, raw: bool, config: &Config) -> String {
     let mut output_string = String::new();
     output_string.push_str("<ol>");
     for value in list {
         output_string.push_str("<li>");
-        output_string.push_str(&html_value(value, config));
+        output_string.push_str(&html_value(value, raw, config));
         output_string.push_str("</li>");
     }
     output_string.push_str("</ol>");
     output_string
 }
 
-fn html_table(table: Vec<Value>, headers: Vec<String>, config: &Config) -> String {
+fn html_table(table: Vec<Value>, headers: Vec<String>, raw: bool, config: &Config) -> String {
     let mut output_string = String::new();
 
     output_string.push_str("<table>");
@@ -412,7 +440,7 @@ fn html_table(table: Vec<Value>, headers: Vec<String>, config: &Config) -> Strin
                     .cloned()
                     .unwrap_or_else(|| Value::nothing(span));
                 output_string.push_str("<td>");
-                output_string.push_str(&html_value(data, config));
+                output_string.push_str(&html_value(data, raw, config));
                 output_string.push_str("</td>");
             }
             output_string.push_str("</tr>");
@@ -423,7 +451,7 @@ fn html_table(table: Vec<Value>, headers: Vec<String>, config: &Config) -> Strin
     output_string
 }
 
-fn html_value(value: Value, config: &Config) -> String {
+fn html_value(value: Value, raw: bool, config: &Config) -> String {
     let mut output_string = String::new();
     match value {
         Value::Binary { val, .. } => {
@@ -432,11 +460,22 @@ fn html_value(value: Value, config: &Config) -> String {
             output_string.push_str(&output);
             output_string.push_str("</pre>");
         }
-        other => output_string.push_str(
-            &v_htmlescape::escape(&other.to_abbreviated_string(config))
-                .to_string()
-                .replace('\n', "<br>"),
-        ),
+        other => {
+            if raw {
+                output_string.push_str(
+                    &other
+                        .to_abbreviated_string(config)
+                        .to_string()
+                        .replace('\n', "<br>"),
+                )
+            } else {
+                output_string.push_str(
+                    &v_htmlescape::escape(&other.to_abbreviated_string(config))
+                        .to_string()
+                        .replace('\n', "<br>"),
+                )
+            }
+        }
     }
     output_string
 }
@@ -686,10 +725,9 @@ fn run_regexes(hash: &HashMap<u32, (&'static str, String)>, contents: &str) -> S
     let hash_count: u32 = hash.len() as u32;
     for n in 0..hash_count {
         let value = hash.get(&n).expect("error getting hash at index");
-        //println!("{},{}", value.0, value.1);
         let re = Regex::new(value.0).expect("problem with color regex");
         let after = re.replace_all(&working_string, &value.1[..]).to_string();
-        working_string = after.clone();
+        working_string = after;
     }
     working_string
 }
@@ -700,8 +738,92 @@ mod tests {
 
     #[test]
     fn test_examples() {
-        use crate::test_examples;
+        use crate::test_examples_with_commands;
+        use nu_command::ToXml;
 
-        test_examples(ToHtml {})
+        test_examples_with_commands(ToHtml {}, &[&ToXml])
+    }
+
+    #[test]
+    fn get_theme_from_asset_file_returns_default() {
+        let result = super::get_theme_from_asset_file(false, None);
+
+        assert!(result.is_ok(), "Expected Ok result for None theme");
+
+        let theme_map = result.unwrap();
+
+        assert_eq!(
+            theme_map.get("background").map(String::as_str),
+            Some("white"),
+            "Expected default background color to be white"
+        );
+
+        assert_eq!(
+            theme_map.get("foreground").map(String::as_str),
+            Some("black"),
+            "Expected default foreground color to be black"
+        );
+
+        assert!(
+            theme_map.contains_key("red"),
+            "Expected default theme to have a 'red' color"
+        );
+
+        assert!(
+            theme_map.contains_key("bold_green"),
+            "Expected default theme to have a 'bold_green' color"
+        );
+    }
+
+    #[test]
+    fn returns_a_valid_theme() {
+        let theme_name = "Dracula".to_string().into_spanned(Span::new(0, 7));
+        let result = super::get_theme_from_asset_file(false, Some(&theme_name));
+
+        assert!(result.is_ok(), "Expected Ok result for valid theme");
+        let theme_map = result.unwrap();
+        let required_keys = [
+            "background",
+            "foreground",
+            "red",
+            "green",
+            "blue",
+            "bold_red",
+            "bold_green",
+            "bold_blue",
+        ];
+
+        for key in required_keys {
+            assert!(
+                theme_map.contains_key(key),
+                "Expected theme to contain key '{key}'"
+            );
+        }
+    }
+
+    #[test]
+    fn fails_with_unknown_theme_name() {
+        let result = super::get_theme_from_asset_file(
+            false,
+            Some(&"doesnt-exist".to_string().into_spanned(Span::new(0, 13))),
+        );
+
+        assert!(result.is_err(), "Expected error for invalid theme name");
+
+        if let Err(err) = result {
+            assert!(
+                matches!(err, ShellError::TypeMismatch { .. }),
+                "Expected TypeMismatch error, got: {err:?}"
+            );
+
+            if let ShellError::TypeMismatch { err_message, span } = err {
+                assert!(
+                    err_message.contains("doesnt-exist"),
+                    "Error message should mention theme name, got: {err_message}"
+                );
+                assert_eq!(span.start, 0);
+                assert_eq!(span.end, 13);
+            }
+        }
     }
 }

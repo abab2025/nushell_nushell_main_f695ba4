@@ -1,14 +1,9 @@
-use indexmap::indexmap;
-use indexmap::map::IndexMap;
-use nu_engine::CallExt;
-use nu_protocol::engine::{EngineState, Stack, StateWorkingSet};
-use nu_protocol::record;
-use nu_protocol::{
-    ast::Call, engine::Command, Category, Example, IntoInterruptiblePipelineData, IntoPipelineData,
-    PipelineData, ShellError, Signature, Span, SyntaxShape, Type, Value,
-};
-use once_cell::sync::Lazy;
-use std::sync::{atomic::AtomicBool, Arc};
+use indexmap::{IndexMap, indexmap};
+use nu_engine::command_prelude::*;
+
+use nu_protocol::Signals;
+use std::collections::HashSet;
+use std::sync::LazyLock;
 
 // Character used to separate directories in a Path Environment variable on windows is ";"
 #[cfg(target_family = "windows")]
@@ -17,14 +12,24 @@ const ENV_PATH_SEPARATOR_CHAR: char = ';';
 #[cfg(not(target_family = "windows"))]
 const ENV_PATH_SEPARATOR_CHAR: char = ':';
 
+// Character used to separate directories in a Path Environment variable on windows is ";"
+#[cfg(target_family = "windows")]
+const LINE_SEPARATOR_CHAR: &str = "\r\n";
+// Character used to separate directories in a Path Environment variable on linux/mac/unix is ":"
+#[cfg(not(target_family = "windows"))]
+const LINE_SEPARATOR_CHAR: char = '\n';
+
 #[derive(Clone)]
 pub struct Char;
 
-static CHAR_MAP: Lazy<IndexMap<&'static str, String>> = Lazy::new(|| {
+static CHAR_MAP: LazyLock<IndexMap<&'static str, String>> = LazyLock::new(|| {
     indexmap! {
         // These are some regular characters that either can't be used or
         // it's just easier to use them like this.
 
+        "nul" => '\x00'.to_string(),                                // nul character, 0x00
+        "null_byte" => '\x00'.to_string(),                          // nul character, 0x00
+        "zero_byte" => '\x00'.to_string(),                          // nul character, 0x00
         // This are the "normal" characters section
         "newline" => '\n'.to_string(),
         "enter" => '\n'.to_string(),
@@ -61,6 +66,9 @@ static CHAR_MAP: Lazy<IndexMap<&'static str, String>> = Lazy::new(|| {
         "path_sep" => std::path::MAIN_SEPARATOR.to_string(),
         "psep" => std::path::MAIN_SEPARATOR.to_string(),
         "separator" => std::path::MAIN_SEPARATOR.to_string(),
+        "eol" => LINE_SEPARATOR_CHAR.to_string(),
+        "lsep" => LINE_SEPARATOR_CHAR.to_string(),
+        "line_sep" => LINE_SEPARATOR_CHAR.to_string(),
         "esep" => ENV_PATH_SEPARATOR_CHAR.to_string(),
         "env_sep" => ENV_PATH_SEPARATOR_CHAR.to_string(),
         "tilde" => '~'.to_string(),                                // ~
@@ -152,6 +160,30 @@ static CHAR_MAP: Lazy<IndexMap<&'static str, String>> = Lazy::new(|| {
     }
 });
 
+static NO_OUTPUT_CHARS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    [
+        // If the character is in the this set, we don't output it to prevent
+        // the broken of `char --list` command table format and alignment.
+        "nul",
+        "null_byte",
+        "zero_byte",
+        "newline",
+        "enter",
+        "nl",
+        "line_feed",
+        "lf",
+        "cr",
+        "crlf",
+        "bel",
+        "backspace",
+        "lsep",
+        "line_sep",
+        "eol",
+    ]
+    .into_iter()
+    .collect()
+});
+
 impl Command for Char {
     fn name(&self) -> &str {
         "char"
@@ -177,7 +209,7 @@ impl Command for Char {
         true
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Output special characters (e.g., 'newline')."
     }
 
@@ -185,7 +217,7 @@ impl Command for Char {
         vec!["line break", "newline", "Unicode"]
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Output newline",
@@ -232,27 +264,29 @@ impl Command for Char {
         let list = call.has_flag_const(working_set, "list")?;
         let integer = call.has_flag_const(working_set, "integer")?;
         let unicode = call.has_flag_const(working_set, "unicode")?;
-        let ctrlc = working_set.permanent().ctrlc.clone();
 
         // handle -l flag
         if list {
-            return generate_character_list(ctrlc, call.head);
+            return Ok(generate_character_list(
+                working_set.permanent().signals().clone(),
+                call.head,
+            ));
         }
 
         // handle -i flag
         if integer {
-            let int_args: Vec<i64> = call.rest_const(working_set, 0)?;
-            handle_integer_flag(int_args, call, call_span)
+            let int_args = call.rest_const(working_set, 0)?;
+            handle_integer_flag(int_args, call_span)
         }
         // handle -u flag
         else if unicode {
-            let string_args: Vec<String> = call.rest_const(working_set, 0)?;
-            handle_unicode_flag(string_args, call, call_span)
+            let string_args = call.rest_const(working_set, 0)?;
+            handle_unicode_flag(string_args, call_span)
         }
         // handle the rest
         else {
-            let string_args: Vec<String> = call.rest_const(working_set, 0)?;
-            handle_the_rest(string_args, call, call_span)
+            let string_args = call.rest_const(working_set, 0)?;
+            handle_the_rest(string_args, call_span)
         }
     }
 
@@ -267,38 +301,42 @@ impl Command for Char {
         let list = call.has_flag(engine_state, stack, "list")?;
         let integer = call.has_flag(engine_state, stack, "integer")?;
         let unicode = call.has_flag(engine_state, stack, "unicode")?;
-        let ctrlc = engine_state.ctrlc.clone();
 
         // handle -l flag
         if list {
-            return generate_character_list(ctrlc, call_span);
+            return Ok(generate_character_list(
+                engine_state.signals().clone(),
+                call_span,
+            ));
         }
 
         // handle -i flag
         if integer {
-            let int_args: Vec<i64> = call.rest(engine_state, stack, 0)?;
-            handle_integer_flag(int_args, call, call_span)
+            let int_args = call.rest(engine_state, stack, 0)?;
+            handle_integer_flag(int_args, call_span)
         }
         // handle -u flag
         else if unicode {
-            let string_args: Vec<String> = call.rest(engine_state, stack, 0)?;
-            handle_unicode_flag(string_args, call, call_span)
+            let string_args = call.rest(engine_state, stack, 0)?;
+            handle_unicode_flag(string_args, call_span)
         }
         // handle the rest
         else {
-            let string_args: Vec<String> = call.rest(engine_state, stack, 0)?;
-            handle_the_rest(string_args, call, call_span)
+            let string_args = call.rest(engine_state, stack, 0)?;
+            handle_the_rest(string_args, call_span)
         }
     }
 }
 
-fn generate_character_list(
-    ctrlc: Option<Arc<AtomicBool>>,
-    call_span: Span,
-) -> Result<PipelineData, ShellError> {
-    Ok(CHAR_MAP
+fn generate_character_list(signals: Signals, call_span: Span) -> PipelineData {
+    CHAR_MAP
         .iter()
         .map(move |(name, s)| {
+            let character = if NO_OUTPUT_CHARS.contains(name) {
+                Value::string("", call_span)
+            } else {
+                Value::string(s, call_span)
+            };
             let unicode = Value::string(
                 s.chars()
                     .map(|c| format!("{:x}", c as u32))
@@ -308,18 +346,17 @@ fn generate_character_list(
             );
             let record = record! {
                 "name" => Value::string(*name, call_span),
-                "character" => Value::string(s, call_span),
+                "character" => character,
                 "unicode" => unicode,
             };
 
             Value::record(record, call_span)
         })
-        .into_pipeline_data(ctrlc))
+        .into_pipeline_data(call_span, signals)
 }
 
 fn handle_integer_flag(
-    int_args: Vec<i64>,
-    call: &Call,
+    int_args: Vec<Spanned<i64>>,
     call_span: Span,
 ) -> Result<PipelineData, ShellError> {
     if int_args.is_empty() {
@@ -328,20 +365,17 @@ fn handle_integer_flag(
             span: call_span,
         });
     }
-    let mut multi_byte = String::new();
-    for (i, &arg) in int_args.iter().enumerate() {
-        let span = call
-            .positional_nth(i)
-            .expect("Unexpected missing argument")
-            .span;
-        multi_byte.push(integer_to_unicode_char(arg, span)?)
-    }
-    Ok(Value::string(multi_byte, call_span).into_pipeline_data())
+
+    let str = int_args
+        .into_iter()
+        .map(integer_to_unicode_char)
+        .collect::<Result<String, _>>()?;
+
+    Ok(Value::string(str, call_span).into_pipeline_data())
 }
 
 fn handle_unicode_flag(
-    string_args: Vec<String>,
-    call: &Call,
+    string_args: Vec<Spanned<String>>,
     call_span: Span,
 ) -> Result<PipelineData, ShellError> {
     if string_args.is_empty() {
@@ -350,57 +384,53 @@ fn handle_unicode_flag(
             span: call_span,
         });
     }
-    let mut multi_byte = String::new();
-    for (i, arg) in string_args.iter().enumerate() {
-        let span = call
-            .positional_nth(i)
-            .expect("Unexpected missing argument")
-            .span;
-        multi_byte.push(string_to_unicode_char(arg, span)?)
-    }
-    Ok(Value::string(multi_byte, call_span).into_pipeline_data())
+
+    let str = string_args
+        .into_iter()
+        .map(string_to_unicode_char)
+        .collect::<Result<String, _>>()?;
+
+    Ok(Value::string(str, call_span).into_pipeline_data())
 }
 
 fn handle_the_rest(
-    string_args: Vec<String>,
-    call: &Call,
+    string_args: Vec<Spanned<String>>,
     call_span: Span,
 ) -> Result<PipelineData, ShellError> {
-    if string_args.is_empty() {
+    let Some(s) = string_args.first() else {
         return Err(ShellError::MissingParameter {
             param_name: "missing name of the character".into(),
             span: call_span,
         });
-    }
-    let special_character = str_to_character(&string_args[0]);
+    };
+
+    let special_character = str_to_character(&s.item);
+
     if let Some(output) = special_character {
         Ok(Value::string(output, call_span).into_pipeline_data())
     } else {
         Err(ShellError::TypeMismatch {
             err_message: "error finding named character".into(),
-            span: call
-                .positional_nth(0)
-                .expect("Unexpected missing argument")
-                .span,
+            span: s.span,
         })
     }
 }
 
-fn integer_to_unicode_char(value: i64, t: Span) -> Result<char, ShellError> {
-    let decoded_char = value.try_into().ok().and_then(std::char::from_u32);
+fn integer_to_unicode_char(value: Spanned<i64>) -> Result<char, ShellError> {
+    let decoded_char = value.item.try_into().ok().and_then(std::char::from_u32);
 
     if let Some(ch) = decoded_char {
         Ok(ch)
     } else {
         Err(ShellError::TypeMismatch {
             err_message: "not a valid Unicode codepoint".into(),
-            span: t,
+            span: value.span,
         })
     }
 }
 
-fn string_to_unicode_char(s: &str, t: Span) -> Result<char, ShellError> {
-    let decoded_char = u32::from_str_radix(s, 16)
+fn string_to_unicode_char(s: Spanned<String>) -> Result<char, ShellError> {
+    let decoded_char = u32::from_str_radix(&s.item, 16)
         .ok()
         .and_then(std::char::from_u32);
 
@@ -409,7 +439,7 @@ fn string_to_unicode_char(s: &str, t: Span) -> Result<char, ShellError> {
     } else {
         Err(ShellError::TypeMismatch {
             err_message: "error decoding Unicode character".into(),
-            span: t,
+            span: s.span,
         })
     }
 }

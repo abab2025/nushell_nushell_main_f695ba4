@@ -1,5 +1,5 @@
-use super::nu_process::*;
 use super::EnvironmentVariable;
+use super::nu_process::*;
 use std::ffi::OsString;
 use std::fmt;
 use std::fmt::Write;
@@ -83,7 +83,7 @@ impl Director {
 }
 
 impl Executable for Director {
-    fn execute(&mut self) -> NuResult {
+    fn execute(&mut self) -> Result<Outcome, NuError> {
         use std::process::Stdio;
 
         match self.executable() {

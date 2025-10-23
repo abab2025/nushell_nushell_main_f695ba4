@@ -1,48 +1,44 @@
-use nu_test_support::fs::AbsolutePath;
-use nu_test_support::fs::Stub::{FileWithContent, FileWithContentToBeTrimmed};
+use nu_test_support::fs::Stub::{EmptyFile, FileWithContent, FileWithContentToBeTrimmed};
 use nu_test_support::nu;
-use nu_test_support::pipeline;
 use nu_test_support::playground::Playground;
 
 #[should_panic]
 #[test]
 fn sources_also_files_under_custom_lib_dirs_path() {
     Playground::setup("source_test_1", |dirs, nu| {
-        let file = AbsolutePath::new(dirs.test().join("config.toml"));
-        let library_path = AbsolutePath::new(dirs.test().join("lib"));
+        let file = dirs.test().join("config.toml");
+        let library_path = dirs.test().join("lib");
 
-        nu.with_config(&file);
-        nu.with_files(vec![FileWithContent(
+        nu.with_config(file);
+        nu.with_files(&[FileWithContent(
             "config.toml",
             &format!(
                 r#"
-                lib_dirs = ["{library_path}"]
+                lib_dirs = ["{}"]
                 skip_welcome_message = true
-            "#
+            "#,
+                library_path.as_os_str().to_str().unwrap(),
             ),
         )]);
 
-        nu.within("lib").with_files(vec![FileWithContent(
+        nu.within("lib").with_files(&[FileWithContent(
             "my_library.nu",
             r#"
                 source-env my_library/main.nu
             "#,
         )]);
-        nu.within("lib/my_library").with_files(vec![FileWithContent(
+        nu.within("lib/my_library").with_files(&[FileWithContent(
             "main.nu",
             r#"
                 $env.hello = "hello nu"
             "#,
         )]);
 
-        let actual = nu!(
-            cwd: ".", pipeline(
-            "
-                source-env my_library.nu ;
-
-                hello
-            "
-        ));
+        let actual = nu!("
+            source-env my_library.nu ;
+        
+            hello
+        ");
 
         assert_eq!(actual.out, "hello nu");
     })
@@ -55,7 +51,7 @@ fn try_source_foo_with_double_quotes_in(testdir: &str, playdir: &str) {
         foo_file.push_str("/foo.nu");
 
         sandbox.mkdir(&testdir);
-        sandbox.with_files(vec![FileWithContent(&foo_file, "echo foo")]);
+        sandbox.with_files(&[FileWithContent(&foo_file, "echo foo")]);
 
         let cmd = String::from("source-env ") + r#"""# + foo_file.as_str() + r#"""#;
 
@@ -72,7 +68,7 @@ fn try_source_foo_with_single_quotes_in(testdir: &str, playdir: &str) {
         foo_file.push_str("/foo.nu");
 
         sandbox.mkdir(&testdir);
-        sandbox.with_files(vec![FileWithContent(&foo_file, "echo foo")]);
+        sandbox.with_files(&[FileWithContent(&foo_file, "echo foo")]);
 
         let cmd = String::from("source-env ") + r#"'"# + foo_file.as_str() + r#"'"#;
 
@@ -89,7 +85,7 @@ fn try_source_foo_without_quotes_in(testdir: &str, playdir: &str) {
         foo_file.push_str("/foo.nu");
 
         sandbox.mkdir(&testdir);
-        sandbox.with_files(vec![FileWithContent(&foo_file, "echo foo")]);
+        sandbox.with_files(&[FileWithContent(&foo_file, "echo foo")]);
 
         let cmd = String::from("source-env ") + foo_file.as_str();
 
@@ -148,7 +144,7 @@ fn can_source_dynamic_path() {
     Playground::setup("can_source_dynamic_path", |dirs, sandbox| {
         let foo_file = "foo.nu";
 
-        sandbox.with_files(vec![FileWithContent(foo_file, "echo foo")]);
+        sandbox.with_files(&[FileWithContent(foo_file, "echo foo")]);
 
         let cmd = format!("let file = `{foo_file}`; source-env $file");
         let actual = nu!(cwd: dirs.test(), &cmd);
@@ -160,7 +156,7 @@ fn can_source_dynamic_path() {
 #[test]
 fn source_env_eval_export_env() {
     Playground::setup("source_env_eval_export_env", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "spam.nu",
             r#"
                 export-env { $env.FOO = 'foo' }
@@ -178,7 +174,7 @@ fn source_env_eval_export_env() {
 #[test]
 fn source_env_eval_export_env_hide() {
     Playground::setup("source_env_eval_export_env", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "spam.nu",
             r#"
                 export-env { hide-env FOO }
@@ -202,7 +198,7 @@ fn source_env_do_cd() {
     Playground::setup("source_env_do_cd", |dirs, sandbox| {
         sandbox
             .mkdir("test1/test2")
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "test1/test2/spam.nu",
                 r#"
                     cd test1/test2
@@ -225,7 +221,7 @@ fn source_env_do_cd_file_relative() {
     Playground::setup("source_env_do_cd_file_relative", |dirs, sandbox| {
         sandbox
             .mkdir("test1/test2")
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "test1/test2/spam.nu",
                 r#"
                     cd ($env.FILE_PWD | path join '..')
@@ -248,7 +244,7 @@ fn source_env_dont_cd_overlay() {
     Playground::setup("source_env_dont_cd_overlay", |dirs, sandbox| {
         sandbox
             .mkdir("test1/test2")
-            .with_files(vec![FileWithContentToBeTrimmed(
+            .with_files(&[FileWithContentToBeTrimmed(
                 "test1/test2/spam.nu",
                 r#"
                     overlay new spam
@@ -271,7 +267,7 @@ fn source_env_dont_cd_overlay() {
 #[test]
 fn source_env_is_scoped() {
     Playground::setup("source_env_is_scoped", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "spam.nu",
             r#"
                 def no-name-similar-to-this [] { 'no-name-similar-to-this' }
@@ -283,20 +279,28 @@ fn source_env_is_scoped() {
 
         let actual = nu!(cwd: dirs.test(), &inp.join("; "));
 
-        assert!(actual.err.contains("executable was not found"));
+        assert!(
+            actual
+                .err
+                .contains("Command `no-name-similar-to-this` not found")
+        );
 
         let inp = &[r#"source-env spam.nu"#, r#"nor-similar-to-this"#];
 
         let actual = nu!(cwd: dirs.test(), &inp.join("; "));
 
-        assert!(actual.err.contains("executable was not found"));
+        assert!(
+            actual
+                .err
+                .contains("Command `nor-similar-to-this` not found")
+        );
     })
 }
 
 #[test]
 fn source_env_const_file() {
     Playground::setup("source_env_const_file", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
+        sandbox.with_files(&[FileWithContentToBeTrimmed(
             "spam.nu",
             r#"
                 $env.FOO = 'foo'
@@ -317,12 +321,31 @@ fn source_env_const_file() {
 
 #[test]
 fn source_respects_early_return() {
-    let actual = nu!(
-        cwd: "tests/fixtures/formats", pipeline(
-        "
-            source early_return.nu
-        "
-    ));
+    let actual = nu!(cwd: "tests/fixtures/formats", "
+        source early_return.nu
+    ");
 
     assert!(actual.err.is_empty());
+}
+
+#[test]
+fn source_after_use_should_not_error() {
+    Playground::setup("source_after_use", |dirs, sandbox| {
+        sandbox.with_files(&[EmptyFile("spam.nu")]);
+
+        let inp = &[r#"use spam.nu"#, r#"source spam.nu"#];
+        let actual = nu!(cwd: dirs.test(), &inp.join("; "));
+        assert!(actual.err.is_empty());
+    })
+}
+
+#[test]
+fn use_after_source_should_not_error() {
+    Playground::setup("use_after_source", |dirs, sandbox| {
+        sandbox.with_files(&[EmptyFile("spam.nu")]);
+
+        let inp = &[r#"source spam.nu"#, r#"use spam.nu"#];
+        let actual = nu!(cwd: dirs.test(), &inp.join("; "));
+        assert!(actual.err.is_empty());
+    })
 }
