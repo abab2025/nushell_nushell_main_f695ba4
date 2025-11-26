@@ -80,7 +80,7 @@ sha2 = "0.10"
 sysinfo = { workspace = true }
 tabled = { version = "0.14.0", features = ["color"], default-features = false }
 terminal_size = "0.3"
-titlecase = "2.0"
+titlecase = "3.6"
 toml = "0.8"
 unicode-segmentation = { workspace = true }
 ureq = { version = "2.9", default-features = false, features = ["charset", "gzip", "json", "native-tls"] }
